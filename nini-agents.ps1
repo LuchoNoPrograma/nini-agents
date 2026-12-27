@@ -1372,6 +1372,30 @@ function Start-LaunchPlan {
     }
 }
 
+# A Claude Code profile can hold a one-year token from `claude setup-token` in
+# <profile>\.oauth-token. When present it replaces the stored /login for that
+# launch. An inherited token is always dropped, and login commands never receive
+# one. Mirrors runtime_apply_claude_oauth_token in lib/multicli-runtime.sh.
+function Set-ClaudeOAuthToken {
+    param($Adapter, [string]$ProfileDir, [string[]]$BinaryArgs, $Plan)
+    if ($Adapter.id -ne 'claude-cli') { return }
+    $variable = 'CLAUDE_CODE_OAUTH_TOKEN'
+    $Plan.ClearEnvironment = @($Plan.ClearEnvironment) + @($variable)
+    $command = @($BinaryArgs) | Select-Object -First 1
+    if (@('auth', 'doctor', 'login', 'logout', 'setup-token') -ccontains $command) { return }
+    $item = Get-Item -LiteralPath (Join-Path $ProfileDir '.oauth-token') -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return }
+    if (-not $item.PSIsContainer -and -not (Test-IsReparsePoint $item)) {
+        $token = ''
+        try { $token = [System.IO.File]::ReadAllText($item.FullName) -replace '\s', '' } catch { $token = '' }
+        if ($token -cmatch '\Ask-ant-oat[A-Za-z0-9_-]*\z') {
+            $Plan.Environment[$variable] = $token
+            return
+        }
+    }
+    [Console]::Error.WriteLine("warning: ignoring the invalid .oauth-token of '$($Adapter.id)/$(Split-Path $ProfileDir -Leaf)'; using its stored login.")
+}
+
 # accountOverlay strategy: the schema-v2 runtime builds the launch plan (env,
 # overlay, injected secret); the launcher only starts it.
 function Invoke-LaunchAccountOverlay {
@@ -1387,6 +1411,7 @@ function Invoke-LaunchAccountOverlay {
     }
     Import-RuntimeModule
     $plan = Get-AccountOverlayLaunchPlan -Adapter $Adapter -ProfileDir $ProfileDir -Binary $Binary -BinaryArgs $BinaryArgs
+    Set-ClaudeOAuthToken -Adapter $Adapter -ProfileDir $ProfileDir -BinaryArgs $BinaryArgs -Plan $plan
     $exitCode = Start-LaunchPlan -Plan $plan -ReturnExitCode
     if ($Adapter.account.mechanism -eq 'fileOverlay' -and $plan.Mode -ne 'detached') {
         Complete-RuntimeProfileCredentialUpdates -Adapter $Adapter -ProfileDir $ProfileDir -Phase post -ChildExitCode $exitCode
@@ -1494,7 +1519,7 @@ function Invoke-LaunchIsolated {
     }
     if (-not $adapterArgsInserted) { $launchArgs += @($adapterArgs) }
 
-    Start-LaunchPlan -Plan ([pscustomobject]@{
+    $plan = [pscustomobject]@{
         Binary = $Binary
         Arguments = @($launchArgs)
         Environment = $environment
@@ -1502,7 +1527,9 @@ function Invoke-LaunchIsolated {
         # must not inherit an unrelated id from the parent process.
         ClearEnvironment = @($Adapter.isolation.clearEnv) + @('MULTICLI_PROFILE_ID')
         Mode = $Adapter.isolation.mode
-    })
+    }
+    Set-ClaudeOAuthToken -Adapter $Adapter -ProfileDir $ProfileDir -BinaryArgs $BinaryArgs -Plan $plan
+    Start-LaunchPlan -Plan $plan
 }
 
 # userDataDir strategy: pass the adapter's --user-data-dir-style args and
@@ -1746,13 +1773,15 @@ function Get-ProfileJsonData {
                     elseif (Test-Path -LiteralPath (Join-Path $profile.FullName '.isolated') -PathType Leaf) { 'isolated' }
                     else { 'full' }
                 $profileSchemaVersion = $(if (Test-Path -LiteralPath (Join-Path $profile.FullName '.profile.json') -PathType Leaf) { 2 } else { 1 })
+                $oauthToken = if ($toolDir.Name -eq 'claude-cli') { Get-Item -LiteralPath (Join-Path $profile.FullName '.oauth-token') -Force -ErrorAction SilentlyContinue }
+                $hasOAuthToken = $oauthToken -and -not $oauthToken.PSIsContainer -and -not (Test-IsReparsePoint $oauthToken) -and $oauthToken.Length -gt 0
                 $profiles += [ordered]@{
                     tool = $toolDir.Name
                     name = $profile.Name
                     type = $type
                     schemaVersion = $profileSchemaVersion
                     sizeBytes = [long](Get-FolderSizeBytes -Path $profile.FullName)
-                    hasAuthFile = [bool](Test-ProfileHasAuthFile -ProfileDir $profile.FullName -SchemaVersion $profileSchemaVersion -CredentialPaths $credentialPaths)
+                    hasAuthFile = [bool]($hasOAuthToken -or (Test-ProfileHasAuthFile -ProfileDir $profile.FullName -SchemaVersion $profileSchemaVersion -CredentialPaths $credentialPaths))
                 }
             }
         }

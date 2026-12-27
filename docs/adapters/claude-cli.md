@@ -51,7 +51,6 @@ Shared root: `%USERPROFILE%\.claude` (Windows), `~/.claude` (macOS/Linux).
 
 ## Known limitations
 
-- The one-year token is applied by the Bash launcher only; the PowerShell launcher does not read `.oauth-token` yet.
 - Shared MCP servers are merged by the Bash launcher only; the PowerShell launcher does not copy them yet.
 - Do not put `ANTHROPIC_API_KEY` or other auth environment into the shared `settings.json`: it would apply to every profile at once.
 - macOS subscription OAuth lives in a fixed Keychain context, so same-user profiles can overwrite each other's login. This adapter supports API-key profiles there; subscription OAuth is unsupported because this adapter does not provide a separate macOS login/Keychain session.

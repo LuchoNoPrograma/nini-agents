@@ -52,7 +52,7 @@ function Write-OverlayAdapter {
 }
 
 function Invoke-OverlayLauncher {
-    param($Scratch, [string[]]$Arguments, [string]$Probe, [string]$Capture)
+    param($Scratch, [string[]]$Arguments, [string]$Probe, [string]$Capture, [string]$Launcher = $script:LauncherPath)
     $environment = @{
         USERPROFILE = $Scratch.UserHome
         HOME = $Scratch.UserHome
@@ -69,8 +69,10 @@ function Invoke-OverlayLauncher {
         $original[$entry.Key] = [Environment]::GetEnvironmentVariable($entry.Key, 'Process')
         [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
     }
+    # Child stderr is captured output here, not an error of the test.
+    $ErrorActionPreference = 'Continue'
     try {
-        $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:LauncherPath @Arguments 2>&1
+        $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Launcher @Arguments 2>&1
         $exitCode = $LASTEXITCODE
     } finally {
         foreach ($name in $original.Keys) { [Environment]::SetEnvironmentVariable($name, $original[$name], 'Process') }
@@ -119,6 +121,59 @@ Describe 'schema-v2 account overlay on Windows' {
             (Test-Path -LiteralPath (Join-Path $scratch.Profiles 'codex\account-a\auth\AGENTS.md')) | Should Be $false
             (Test-Path -LiteralPath (Join-Path $scratch.Profiles 'codex\account-a\auth\AGENTS.override.md')) | Should Be $false
             (Test-Path -LiteralPath (Join-Path $scratch.Profiles 'codex\account-a\auth\log')) | Should Be $false
+        } finally { Remove-Item -LiteralPath $scratch.Root -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'uses the one-year token of a Claude profile, never an inherited one, except for login commands' {
+        $scratch = New-OverlayScratch
+        $inherited = $env:CLAUDE_CODE_OAUTH_TOKEN
+        try {
+            $claudeTools = Join-Path $scratch.Tools 'claude-cli'
+            New-Item -ItemType Directory -Force -Path $claudeTools | Out-Null
+            Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'ai-tools\claude-cli\adapter.json') -Destination (Join-Path $claudeTools 'adapter.json')
+            $probe = Join-Path $scratch.Root 'probe.cmd'
+            '@echo token=[%CLAUDE_CODE_OAUTH_TOKEN%]' | Set-Content -LiteralPath $probe -Encoding ASCII
+            $env:CLAUDE_CODE_OAUTH_TOKEN = 'sk-ant-oat01-inherited'
+
+            foreach ($case in @(@{ Name = 'overlay'; Extra = @() }, @{ Name = 'private'; Extra = @('--isolated') })) {
+                $spec = "claude-cli/$($case.Name)"
+                $tokenFile = Join-Path $scratch.Profiles "claude-cli\$($case.Name)\.oauth-token"
+                (Invoke-OverlayLauncher -Scratch $scratch -Arguments (@('new', $spec, '--no-seed') + $case.Extra)).ExitCode | Should Be 0
+                (Invoke-OverlayLauncher -Scratch $scratch -Arguments @('launch', $spec) -Probe $probe).Output | Should Match 'token=\[\]'
+
+                [IO.File]::WriteAllText($tokenFile, "sk-ant-oat01-own`n")
+                (Invoke-OverlayLauncher -Scratch $scratch -Arguments @('launch', $spec) -Probe $probe).Output | Should Match 'token=\[sk-ant-oat01-own\]'
+                (Invoke-OverlayLauncher -Scratch $scratch -Arguments @('exec', $spec, 'auth', 'status') -Probe $probe).Output | Should Match 'token=\[\]'
+                $json = (Invoke-OverlayLauncher -Scratch $scratch -Arguments @('list', '--json')).Output | ConvertFrom-Json
+                ($json.data.profiles | Where-Object { $_.name -eq $case.Name }).hasAuthFile | Should Be $true
+
+                [IO.File]::WriteAllText($tokenFile, 'broken value')
+                $result = Invoke-OverlayLauncher -Scratch $scratch -Arguments @('launch', $spec) -Probe $probe
+                $result.Output | Should Match 'token=\[\]'
+                $result.Output | Should Match 'ignoring the invalid'
+                $result.Output | Should Not Match 'broken value'
+            }
+        } finally {
+            $env:CLAUDE_CODE_OAUTH_TOKEN = $inherited
+            Remove-Item -LiteralPath $scratch.Root -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'passes arguments after -- through the installed entry point and keeps the exit code' {
+        $scratch = New-OverlayScratch
+        try {
+            Write-OverlayAdapter -Scratch $scratch
+            $entry = Join-Path $script:RepoRoot 'nini-agents-entry.ps1'
+            $probe = Join-Path $scratch.Root 'probe.cmd'
+            "@echo args=[%*]`r`n@exit /b 7" | Set-Content -LiteralPath $probe -Encoding ASCII
+            (Invoke-OverlayLauncher -Scratch $scratch -Arguments @('new', 'fixture/account-a', '--no-seed') -Launcher $entry).ExitCode | Should Be 0
+            foreach ($command in @('launch', 'exec')) {
+                $result = Invoke-OverlayLauncher -Scratch $scratch -Arguments @($command, 'fixture/account-a', '--', '-p', 'two words', '--json') -Probe $probe -Launcher $entry
+                $result.Output | Should Match 'args=\[-p "two words" --json\]'
+                $result.ExitCode | Should Be 7
+            }
+            $json = (Invoke-OverlayLauncher -Scratch $scratch -Arguments @('--json', 'list') -Launcher $entry).Output | ConvertFrom-Json
+            $json.data.count | Should Be 1
         } finally { Remove-Item -LiteralPath $scratch.Root -Recurse -Force -ErrorAction SilentlyContinue }
     }
 
