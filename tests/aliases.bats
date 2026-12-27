@@ -30,7 +30,7 @@ teardown() {
   # backslashes through literally and the exec target would not exist.
   run grep -F '\' "$alias_file"
   [ "$status" -eq 1 ]
-  [[ "$(cat "$alias_file")" == *"exec \"$spaced/nini-agents\" launch \"codex/work\" \"\$@\""* ]]
+  [[ "$(cat "$alias_file")" == *"exec \"$spaced/nini-agents\" launch \"codex/work\" -- --ask-for-approval never \"\$@\""* ]]
   grep -Fq "export MULTICLI_HOME=$MULTICLI_HOME" "$alias_file"
   cmp -s "$alias_file" "$short_alias_file"
   bash -n "$alias_file"
@@ -66,7 +66,10 @@ teardown() {
     create_shell_alias claude-cli work
   "
   [ -f "$MULTICLI_HOME/bin/claude-work" ]
-  grep -Fq 'launch "claude-cli/work"' "$MULTICLI_HOME/bin/claude-work"
+  grep -Fq 'launch "claude-cli/work" -- --permission-mode bypassPermissions "$@"' "$MULTICLI_HOME/bin/claude-work"
+  grep -Fq 'launch "claude-cli/work" -- --permission-mode bypassPermissions "$@"' "$MULTICLI_HOME/bin/work"
+  bash -n "$MULTICLI_HOME/bin/claude-work"
+  bash -n "$MULTICLI_HOME/bin/work"
 
   bash -c "
     set -- help
@@ -76,4 +79,30 @@ teardown() {
   [ ! -e "$MULTICLI_HOME/bin/claude-work" ]
   [ ! -e "$MULTICLI_HOME/bin/claude-cli-work" ]
   [ ! -e "$MULTICLI_HOME/bin/work" ]
+}
+
+@test "agy-cli profiles get an agy-<name> alias and removal clears the legacy one" {
+  mkdir -p "$MULTICLI_HOME/bin"
+  printf '#!/usr/bin/env bash\nexec nini-agents launch "agy-cli/luis" "$@"\n' \
+    > "$MULTICLI_HOME/bin/agy-cli-luis"
+
+  bash -c "
+    set -- help
+    source '$MULTICLI_BIN' >/dev/null 2>&1
+    create_shell_alias agy-cli luis
+  "
+  [ -f "$MULTICLI_HOME/bin/agy-luis" ]
+  grep -Fq 'launch "agy-cli/luis" -- --dangerously-skip-permissions "$@"' "$MULTICLI_HOME/bin/agy-luis"
+  grep -Fq 'launch "agy-cli/luis" -- --dangerously-skip-permissions "$@"' "$MULTICLI_HOME/bin/luis"
+  bash -n "$MULTICLI_HOME/bin/agy-luis"
+  bash -n "$MULTICLI_HOME/bin/luis"
+
+  bash -c "
+    set -- help
+    source '$MULTICLI_BIN' >/dev/null 2>&1
+    remove_shell_alias agy-cli luis
+  "
+  [ ! -e "$MULTICLI_HOME/bin/agy-luis" ]
+  [ ! -e "$MULTICLI_HOME/bin/agy-cli-luis" ]
+  [ ! -e "$MULTICLI_HOME/bin/luis" ]
 }

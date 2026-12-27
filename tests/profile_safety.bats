@@ -258,3 +258,22 @@ PY
   [[ "$output" == *"nini-agents migrate legacycli/work"* ]]
   [ ! -e "$MULTICLI_HOME/legacycli/work" ]
 }
+
+@test "rename repoints runtime links that target the old profile directory" {
+  local old_dir="$MULTICLI_HOME/fixture/account-a"
+  local new_dir="$MULTICLI_HOME/fixture/account-b"
+  local outside="$MULTICLI_SCRATCH/shared-plugins"
+  mkdir -p "$old_dir/auth" "$old_dir/.runtime/.fixture/config/skills" "$outside"
+  printf '{"access_token":"tok"}\n' > "$old_dir/auth/auth.json"
+  ln -s "$old_dir/auth/auth.json" "$old_dir/.runtime/.fixture/auth.json"
+  ln -s "$old_dir/.runtime/.fixture/config/skills" "$old_dir/.runtime/.fixture/skills"
+  ln -s "$outside" "$old_dir/.runtime/.fixture/plugins"
+
+  run multicli rename fixture/account-a fixture/account-b
+
+  [ "$status" -eq 0 ]
+  [ "$(readlink "$new_dir/.runtime/.fixture/auth.json")" = "$new_dir/auth/auth.json" ]
+  [ "$(readlink "$new_dir/.runtime/.fixture/skills")" = "$new_dir/.runtime/.fixture/config/skills" ]
+  [ "$(readlink "$new_dir/.runtime/.fixture/plugins")" = "$outside" ]
+  [ "$(cat "$new_dir/.runtime/.fixture/auth.json")" = '{"access_token":"tok"}' ]
+}

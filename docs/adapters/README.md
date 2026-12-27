@@ -4,7 +4,7 @@ Nini Agents supports 17 AI tools. Each guide covers installation, account isolat
 
 | AI tool | Product | Type | Account boundary | Manifest |
 |---|---|---|---|---|
-| [`agy-cli`](agy-cli.md) | Antigravity CLI (agy) | CLI | OS user | [JSON](../../ai-tools/agy-cli/adapter.json) |
+| [`agy-cli`](agy-cli.md) | Antigravity CLI (agy) | CLI | File overlay | [JSON](../../ai-tools/agy-cli/adapter.json) |
 | [`antigravity`](antigravity.md) | Google Antigravity IDE | IDE | OS user | [JSON](../../ai-tools/antigravity/adapter.json) |
 | [`claude-cli`](claude-cli.md) | Claude Code | CLI | File overlay | [JSON](../../ai-tools/claude-cli/adapter.json) |
 | [`codex`](codex.md) | OpenAI Codex CLI | CLI | File overlay | [JSON](../../ai-tools/codex/adapter.json) |

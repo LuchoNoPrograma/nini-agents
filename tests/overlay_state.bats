@@ -579,6 +579,81 @@ PROBE
   [ ! -e "$MULTICLI_HOME/codex/account-a/auth/log" ]
 }
 
+@test "Claude adapter shares native MCP servers without copying account state" {
+  mkdir -p "$TOOLS_ROOT/claude-cli"
+  cp "$MULTICLI_REPO_ROOT/ai-tools/claude-cli/adapter.json" "$TOOLS_ROOT/claude-cli/adapter.json"
+  cat > "$HOME/.claude.json" <<'JSON'
+{"oauthAccount":{"emailAddress":"native@example.test"},"mcpServers":{"shared":{"command":"native"}},
+ "projects":{"/work/app":{"mcpServers":{"db-prod":{"command":"prod"}}},"/work/unopened":{"mcpServers":{"other":{"command":"x"}}}}}
+JSON
+
+  run multicli new claude-cli/account-a --no-seed
+  [ "$status" -eq 0 ]
+  run multicli launch claude-cli/account-a
+  [ "$status" -eq 0 ]
+
+  local profile_json="$MULTICLI_HOME/claude-cli/account-a/.runtime/.claude.json"
+  # Without a profile .claude.json yet, nothing is created for Claude to onboard over.
+  [ ! -e "$profile_json" ]
+  cat > "$profile_json" <<'JSON'
+{"oauthAccount":{"emailAddress":"a@example.test"},"mcpServers":{"shared":{"command":"stale"},"own":{"command":"mine"}},
+ "projects":{"/work/app":{"allowedTools":[]}}}
+JSON
+
+  run multicli launch claude-cli/account-a
+  [ "$status" -eq 0 ]
+  run jq -e '
+    .oauthAccount.emailAddress == "a@example.test"
+    and .mcpServers == {"shared":{"command":"native"},"own":{"command":"mine"}}
+    and .projects == {"/work/app":{"allowedTools":[],"mcpServers":{"db-prod":{"command":"prod"}}}}
+  ' "$profile_json"
+  [ "$status" -eq 0 ]
+
+  printf '{not json' > "$HOME/.claude.json"
+  run multicli launch claude-cli/account-a
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Cannot share MCP servers"* ]]
+  run jq -e '.mcpServers.own.command == "mine"' "$profile_json"
+  [ "$status" -eq 0 ]
+}
+
+@test "Claude profiles use their one-year token, never an inherited one, except for login commands" {
+  mkdir -p "$TOOLS_ROOT/claude-cli"
+  cp "$MULTICLI_REPO_ROOT/ai-tools/claude-cli/adapter.json" "$TOOLS_ROOT/claude-cli/adapter.json"
+  local probe="$MULTICLI_SCRATCH/claude-probe" mode profile
+  printf '#!/bin/sh\nprintf "token=<%%s>\\n" "$CLAUDE_CODE_OAUTH_TOKEN"\n' > "$probe"
+  chmod +x "$probe"
+  export MULTICLI_OVERRIDE_BINARY="$probe" CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-inherited
+
+  for mode in "" --isolated; do
+    profile="account-${mode#--}x"
+    run multicli new "claude-cli/$profile" --no-seed $mode
+    [ "$status" -eq 0 ]
+    run multicli launch "claude-cli/$profile"
+    [[ "$output" == *"token=<>"* ]]
+
+    printf 'sk-ant-oat01-own\n' > "$MULTICLI_HOME/claude-cli/$profile/.oauth-token"
+    run multicli launch "claude-cli/$profile"
+    [[ "$output" == *"token=<sk-ant-oat01-own>"* ]]
+    run multicli exec "claude-cli/$profile" -- -p hi
+    [[ "$output" == *"token=<sk-ant-oat01-own>"* ]]
+    run multicli exec "claude-cli/$profile" -- auth status --json
+    [[ "$output" == *"token=<>"* ]]
+    run multicli exec "claude-cli/$profile" -- doctor
+    [[ "$output" == *"token=<>"* ]]
+
+    run multicli list --json
+    [ "$(printf '%s' "$output" | jq --arg p "$profile" '.data.profiles[] | select(.name == $p) | .hasAuthFile')" = true ]
+
+    printf 'broken value' > "$MULTICLI_HOME/claude-cli/$profile/.oauth-token"
+    run multicli launch "claude-cli/$profile"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"token=<>"* ]]
+    [[ "$output" == *"ignoring the invalid .oauth-token"* ]]
+    [[ "$output" != *"broken value"* ]]
+  done
+}
+
 @test "matrix: Hyper without the title-lock opt-in emits no private title protocol (+2 related)" {
   # Case 1: Hyper without the title-lock opt-in emits no private title protocol
   mkdir -p "$TOOLS_ROOT/codex" "$MULTICLI_HOME/codex/omega"
@@ -790,6 +865,132 @@ PROBE
   [ -d "$HOME/.fixture/agents" ]
 }
 
+@test "matrix: atomically replaced shared filePaths reconcile in place without full rebuild (+2 related)" {
+  # Case 1: foreground child atomically replacing a shared filePath persists it and restores the link
+  jq '.normalState.runtimeSubdir=".fixture/state"' \
+    "$TOOLS_ROOT/fixture/adapter.json" > "$TOOLS_ROOT/fixture/updated.json"
+  mv "$TOOLS_ROOT/fixture/updated.json" "$TOOLS_ROOT/fixture/adapter.json"
+  run multicli new fixture/account-a --no-seed
+  [ "$status" -eq 0 ]
+
+  cat > "$MULTICLI_OVERRIDE_BINARY" <<'PROBE'
+#!/usr/bin/env bash
+set -euo pipefail
+target="${FIXTURE_HOME}/.fixture/state/config.toml"
+tmp="${target}.tmp.$$"
+printf 'updated-by-child = true\n' > "$tmp"
+chmod 600 "$tmp"
+mv -f "$tmp" "$target"
+PROBE
+  chmod +x "$MULTICLI_OVERRIDE_BINARY"
+
+  run multicli launch fixture/account-a
+
+  [ "$status" -eq 0 ] || printf '%s\n' "$output" >&3
+  local runtime_cfg="$MULTICLI_HOME/fixture/account-a/.runtime/.fixture/state/config.toml"
+  [ -L "$runtime_cfg" ]
+  [ "$runtime_cfg" -ef "$HOME/.fixture/config.toml" ]
+  [ "$(tr -d '\r' < "$HOME/.fixture/config.toml")" = "updated-by-child = true" ]
+
+  teardown
+  setup
+
+  # Case 2: warm recovery reconciles a replaced shared filePath without rebuilding or touching unwritable sibling dirs
+  case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*|Windows*) skip "POSIX directory write-bit simulation" ;;
+  esac
+  jq '.normalState.runtimeSubdir=".fixture/state"' \
+    "$TOOLS_ROOT/fixture/adapter.json" > "$TOOLS_ROOT/fixture/updated.json"
+  mv "$TOOLS_ROOT/fixture/updated.json" "$TOOLS_ROOT/fixture/adapter.json"
+  run multicli new fixture/account-a --no-seed
+  [ "$status" -eq 0 ]
+  run multicli launch fixture/account-a
+  [ "$status" -eq 0 ]
+
+  local runtime="$MULTICLI_HOME/fixture/account-a/.runtime"
+  local runtime_cfg="$runtime/.fixture/state/config.toml"
+  rm "$runtime_cfg"
+  printf 'updated-before-recovery = true\n' > "$runtime_cfg"
+  mkdir -p "$runtime/.mozilla/firefox"
+  chmod 555 "$runtime/.mozilla"
+
+  run multicli launch fixture/account-a
+  chmod 755 "$runtime/.mozilla"
+
+  [ "$status" -eq 0 ] || printf '%s\n' "$output" >&3
+  [ -L "$runtime_cfg" ]
+  [ "$runtime_cfg" -ef "$HOME/.fixture/config.toml" ]
+  [ "$(tr -d '\r' < "$HOME/.fixture/config.toml")" = "updated-before-recovery = true" ]
+  [ -d "$runtime/.mozilla/firefox" ]
+
+  teardown
+  setup
+
+  # Case 3: shared file reconciliation rejects an unexpected POSIX hardlink replacement
+  case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*|Windows*) skip "POSIX hardlink safety check" ;;
+  esac
+  run multicli new fixture/account-a --no-seed
+  [ "$status" -eq 0 ]
+  run multicli launch fixture/account-a
+  [ "$status" -eq 0 ]
+
+  local runtime_cfg="$MULTICLI_HOME/fixture/account-a/.runtime/config.toml"
+  local outside="$MULTICLI_SCRATCH/outside-config.toml"
+  local alias="$MULTICLI_SCRATCH/outside-config.alias"
+  printf 'original\n' > "$HOME/.fixture/config.toml"
+  printf 'outside\n' > "$outside"
+  ln "$outside" "$alias"
+  rm "$runtime_cfg"
+  ln "$outside" "$runtime_cfg"
+
+  run multicli launch fixture/account-a
+
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Refusing to reconcile shared file config.toml"* ]]
+  [[ "$output" == *"unexpected hardlinks"* ]]
+  [ "$(tr -d '\r' < "$HOME/.fixture/config.toml")" = "original" ]
+}
+
+@test "overlay rebuild preflights unwritable runtime directories without losing state or leaving staging" {
+  case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*|Windows*) skip "POSIX directory write-bit preflight" ;;
+  esac
+  run multicli new fixture/account-a --no-seed
+  [ "$status" -eq 0 ]
+  run multicli launch fixture/account-a
+  [ "$status" -eq 0 ]
+
+  local profile="$MULTICLI_HOME/fixture/account-a"
+  local runtime="$profile/.runtime"
+  printf '{"keep":"me"}\n' > "$runtime/.aaa-profile.json"
+  mkdir -p "$runtime/.mozilla/firefox"
+  chmod 555 "$runtime/.mozilla"
+  # Removing a managed directory link forces a genuine full rebuild.
+  rm "$runtime/agents"
+
+  run multicli launch fixture/account-a
+  local failed_status="$status"
+  local failed_output="$output"
+  local staging_matches=("$profile"/.runtime.staging.*)
+
+  chmod 755 "$runtime/.mozilla"
+
+  [ "$failed_status" -ne 0 ]
+  [[ "$failed_output" == *"runtime path '$runtime/.mozilla' is not writable (owner:"* ]]
+  # Profile-local files sorting earlier must remain untouched in .runtime, and no staging dir lingers.
+  [ -f "$runtime/.aaa-profile.json" ]
+  [ "$(tr -d '\r' < "$runtime/.aaa-profile.json")" = '{"keep":"me"}' ]
+  [ ! -e "${staging_matches[0]:-}" ]
+
+  # Once permissions are fixed, the rebuild succeeds and preserves both entries.
+  run multicli launch fixture/account-a
+  [ "$status" -eq 0 ] || printf '%s\n' "$output" >&3
+  [ -L "$runtime/agents" ]
+  [ "$(tr -d '\r' < "$runtime/.aaa-profile.json")" = '{"keep":"me"}' ]
+  [ -d "$runtime/.mozilla/firefox" ]
+}
+
 @test "matrix: legacy file-overlay launch keeps the whole root and does not migrate credentials (+2 related)" {
   # Case 1: legacy file-overlay launch keeps the whole root and does not migrate credentials
   local profile="$MULTICLI_HOME/fixture/legacy"
@@ -895,4 +1096,152 @@ PROBE
   [ "$status" -eq 1 ]
   [[ "$output" == *"Create this profile with --isolated"* ]]
   [[ "$output" != *"legacy-isolated"* ]]
+}
+
+setup_agy_profile() {
+  export MULTICLI_PLATFORM=linux
+  mkdir -p "$TOOLS_ROOT/agy-cli"
+  cp "$MULTICLI_REPO_ROOT/ai-tools/agy-cli/adapter.json" "$TOOLS_ROOT/agy-cli/"
+  profile="$MULTICLI_HOME/agy-cli/work"
+  auth="$profile/auth/antigravity-oauth-token"
+  token="$profile/.runtime/.gemini/antigravity-cli/antigravity-oauth-token"
+  run "$MULTICLI_BIN" --json new agy-cli/work --shared --no-seed
+  [ "$status" -eq 0 ]
+}
+
+agy_inode() {
+  stat -c %i "$1" 2>/dev/null || stat -f %i "$1"
+}
+
+@test "agy-cli exec exposes no empty token and reconciles the first login on the next exec" {
+  setup_agy_profile
+  cat > "$MULTICLI_OVERRIDE_BINARY" <<'PROBE'
+#!/usr/bin/env bash
+set -eu
+token="$2/antigravity-cli/antigravity-oauth-token"
+if [ "$3" = acp ]; then
+  [ ! -e "$token" ] && [ ! -L "$token" ] || exit 41
+  printf '{"synthetic":true}\n' > "$token"
+else
+  [ -s "$token" ] && [ -L "$token" ]
+fi
+PROBE
+  run "$MULTICLI_BIN" exec agy-cli/work -- acp --login
+  [ "$status" -eq 0 ]
+  [ -s "$token" ]
+  [ ! -L "$token" ]
+  local created
+  created="$(agy_inode "$token")"
+  run "$MULTICLI_BIN" exec agy-cli/work -- -p /usage --output-format json
+  [ "$status" -eq 0 ]
+  [ "$token" -ef "$auth" ]
+  [ "$(agy_inode "$auth")" = "$created" ]
+}
+
+@test "agy-cli retries login with an old empty link without rebuilding the runtime" {
+  setup_agy_profile
+  run "$MULTICLI_BIN" launch agy-cli/work -- acp --login
+  [ "$status" -eq 0 ]
+  [ ! -e "$token" ]
+  [ ! -L "$token" ]
+  ln -s "$auth" "$token"
+  local original
+  original="$(agy_inode "$profile/.runtime")"
+  run "$MULTICLI_BIN" exec agy-cli/work -- acp --login
+  [ "$status" -eq 0 ]
+  [ ! -e "$token" ]
+  [ ! -L "$token" ]
+  [ -f "$auth" ]
+  [ ! -s "$auth" ]
+  [ "$(agy_inode "$profile/.runtime")" = "$original" ]
+}
+
+@test "agy-cli never unlinks an unexpected token target on retry" {
+  setup_agy_profile
+  run "$MULTICLI_BIN" exec agy-cli/work -- acp --login
+  [ "$status" -eq 0 ]
+  local outside="$MULTICLI_SCRATCH/unrelated"
+  : > "$outside"
+  ln -s "$outside" "$token"
+  run "$MULTICLI_BIN" exec agy-cli/work -- acp --login
+  [ "$status" -ne 0 ]
+  [[ "$output" = *"unexpected link"* ]]
+  [ "$token" -ef "$outside" ]
+}
+
+@test "agy-cli refuses to replace saved credentials with a zero-byte runtime file" {
+  setup_agy_profile
+  run "$MULTICLI_BIN" exec agy-cli/work -- acp --login
+  [ "$status" -eq 0 ]
+  printf '{"synthetic":true}\n' > "$auth"
+  : > "$token"
+  run "$MULTICLI_BIN" exec agy-cli/work -- acp --login
+  [ "$status" -ne 0 ]
+  [[ "$output" = *"empty runtime file"* ]]
+  [ -s "$auth" ]
+}
+
+@test "agy-cli launch isolates via --gemini_dir while preserving host HOME, XDG, and D-Bus" {
+  local agy_tools="$TOOLS_ROOT/agy-cli"
+  local agy_probe="$MULTICLI_SCRATCH/capture-agy-env"
+  local agy_capture="$MULTICLI_SCRATCH/agy-env.json"
+  mkdir -p "$agy_tools"
+  cp "$MULTICLI_REPO_ROOT/ai-tools/agy-cli/adapter.json" "$agy_tools/adapter.json"
+
+  cat > "$agy_probe" <<'PROBE'
+#!/usr/bin/env bash
+set -euo pipefail
+jq -n \
+  --arg home "${HOME:-}" \
+  --arg xdg "${XDG_CONFIG_HOME:-}" \
+  --arg force_file "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" \
+  --arg cred_scope "${ANTIGRAVITY_CREDENTIAL_SCOPE:-}" \
+  --arg profile_id "${MULTICLI_PROFILE_ID:-}" \
+  --arg dbus "${DBUS_SESSION_BUS_ADDRESS:-}" \
+  --arg gemini_key "${GEMINI_API_KEY:-}" \
+  --arg adc_auth "${AGY_ADC_AUTH:-}" \
+  '{
+    home:$home,
+    xdg:$xdg,
+    forceFile:$force_file,
+    credScope:$cred_scope,
+    profileId:$profile_id,
+    dbus:$dbus,
+    geminiKey:$gemini_key,
+    adcAuth:$adc_auth,
+    args:$ARGS.positional
+  }' --args -- "$@" > "$AGY_CAPTURE_OUTPUT"
+PROBE
+  chmod +x "$agy_probe"
+
+  run env MULTICLI_PLATFORM=linux "$MULTICLI_BIN" new agy-cli/work --no-seed
+  [ "$status" -eq 0 ] || printf '%s\n' "$output" >&3
+
+  local host_home="$HOME"
+  local host_xdg="$HOME/.custom-config"
+  local host_dbus="unix:path=/run/user/1000/bus"
+  local expected_runtime="$MULTICLI_HOME/agy-cli/work/.runtime"
+
+  run env \
+    MULTICLI_PLATFORM=linux \
+    MULTICLI_OVERRIDE_BINARY="$agy_probe" \
+    AGY_CAPTURE_OUTPUT="$agy_capture" \
+    XDG_CONFIG_HOME="$host_xdg" \
+    DBUS_SESSION_BUS_ADDRESS="$host_dbus" \
+    GEMINI_API_KEY="leaked-key" \
+    AGY_ADC_AUTH="1" \
+    "$MULTICLI_BIN" launch agy-cli/work -- acp --login
+
+  [ "$status" -eq 0 ] || printf '%s\n' "$output" >&3
+  [ "$(jq -r '.home' "$agy_capture")" = "$host_home" ]
+  [ "$(jq -r '.xdg' "$agy_capture")" = "$host_xdg" ]
+  [ "$(jq -r '.forceFile' "$agy_capture")" = "1" ]
+  [ -n "$(jq -r '.profileId' "$agy_capture")" ]
+  [ "$(jq -r '.credScope' "$agy_capture")" = "$(jq -r '.profileId' "$agy_capture")" ]
+  [ "$(jq -r '.dbus' "$agy_capture")" = "$host_dbus" ]
+  [ "$(jq -r '.geminiKey' "$agy_capture")" = "" ]
+  [ "$(jq -r '.adcAuth' "$agy_capture")" = "" ]
+  run jq -e --arg gem "$expected_runtime/.gemini" \
+    '.args == ["--gemini_dir", $gem, "acp", "--login"]' "$agy_capture"
+  [ "$status" -eq 0 ]
 }

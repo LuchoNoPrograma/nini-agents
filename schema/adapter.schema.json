@@ -93,6 +93,12 @@
             "type": "string"
           }
         },
+        "prependArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "shareFromRealHome": {
           "type": "array",
           "items": {

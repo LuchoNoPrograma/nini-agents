@@ -1151,10 +1151,12 @@ function Copy-ProfileTo {
 # Aliases & shortcuts
 # =============================================================================
 
-# Command name of a profile's canonical alias. Claude Code profiles drop the
-# "-cli" suffix so `claude-cli/work` is launched as `claude-work`.
+# Command name of a profile's canonical alias. Claude Code and Antigravity CLI
+# profiles drop the "-cli" suffix so `claude-cli/work` is launched as
+# `claude-work` and `agy-cli/luis` as `agy-luis`.
 function Get-AliasCommandName {
     param([string]$Tool, [string]$Name)
+    if ($Tool -eq 'agy-cli') { return "agy-$Name" }
     if ($Tool -eq 'claude-cli') { return "claude-$Name" }
     return "$Tool-$Name"
 }
@@ -1459,6 +1461,17 @@ function Invoke-LaunchIsolated {
         $environment['TMP']          = $tempDir
     }
 
+    $prependArgs = @()
+    foreach ($argument in @($Adapter.isolation.prependArgs)) {
+        if ($null -eq $argument -or $argument -eq '') { continue }
+        $prependArgs += ([string]$argument).
+            Replace('{profileDir}', $ProfileDir).
+            Replace('{profileId}', $profileId).
+            Replace('{authDir}', (Join-Path $ProfileDir 'auth')).
+            Replace('{runtimeRoot}', $ProfileDir).
+            Replace('{sharedStateRoot}', $ProfileDir).
+            Replace('{realHome}', $env:USERPROFILE)
+    }
     $adapterArgs = @()
     foreach ($argument in @($Adapter.isolation.args)) {
         if ($null -eq $argument -or $argument -eq '') { continue }
@@ -1470,7 +1483,7 @@ function Invoke-LaunchIsolated {
             Replace('{sharedStateRoot}', $ProfileDir).
             Replace('{realHome}', $env:USERPROFILE)
     }
-    $launchArgs = @()
+    $launchArgs = @($prependArgs)
     $adapterArgsInserted = $false
     foreach ($argument in @($BinaryArgs)) {
         if (-not $adapterArgsInserted -and $argument -eq '--') {

@@ -60,6 +60,31 @@ JSON
   [ "$output" = "$local_bin" ]
 }
 
+@test "find_adapter_binary prefers the active NVM npm Codex over a stale user-local fallback" {
+  local nvm_bin="$MULTICLI_SCRATCH/nvm/bin"
+  local local_bin="$HOME/.local/bin"
+  mkdir -p "$nvm_bin" "$local_bin" "$MULTICLI_TOOLS_DIR/codex"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$nvm_bin/codex"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$local_bin/codex"
+  chmod +x "$nvm_bin/codex" "$local_bin/codex"
+  jq '.binary.linux = [.binary.linux[] | select(. == "$NVM_BIN/codex" or . == "$HOME/.local/bin/codex")]' \
+    "$MULTICLI_REPO_ROOT/ai-tools/codex/adapter.json" > "$MULTICLI_TOOLS_DIR/codex/adapter.json"
+
+  run env HOME="$HOME" NVM_BIN="$nvm_bin" PATH="$local_bin:$nvm_bin:/usr/bin:/bin" \
+    MULTICLI_PLATFORM=linux MULTICLI_TOOLS_DIR="$MULTICLI_TOOLS_DIR" \
+    bash -c 'multicli_bin="$1"; set -- help; source "$multicli_bin" >/dev/null; find_adapter_binary codex' _ "$MULTICLI_BIN"
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "$nvm_bin/codex" ]
+
+  run env HOME="$HOME" PATH="/usr/bin:/bin" \
+    MULTICLI_PLATFORM=linux MULTICLI_TOOLS_DIR="$MULTICLI_TOOLS_DIR" \
+    bash -c 'unset NVM_BIN; multicli_bin="$1"; set -- help; source "$multicli_bin" >/dev/null; find_adapter_binary codex' _ "$MULTICLI_BIN"
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "$local_bin/codex" ]
+}
+
 @test "Codex binary discovery prefers PATH before fixed fallback installs" {
   local path_bin="$MULTICLI_SCRATCH/path-bin"
   local selected_codex="$path_bin/codex"

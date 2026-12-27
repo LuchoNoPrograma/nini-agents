@@ -5,7 +5,7 @@
 # profile-local under <profile>/auth, declared shared/session state is linked
 # from the adapter's native root, and the launch environment is expanded from
 # adapter placeholders. Sourced by nini-agents after lib/adapter-validation.sh;
-# relies on the launcher's abort/platform/resolve_path_token and the jq
+# relies on the launcher's abort/warn/platform/resolve_path_token and the jq
 # helpers below.
 
 # jq helpers. The trailing `|| true` is load-bearing: the launcher runs with
@@ -350,6 +350,51 @@ runtime_remove_overlay() {
   rm -rf "$runtime_root"
 }
 
+runtime_entry_owner() {
+  stat -c '%U:%G' "$1" 2>/dev/null || stat -f '%Su:%Sg' "$1" 2>/dev/null || printf 'unknown\n'
+}
+
+# Verify that every runtime directory we need to move or remove during a full
+# overlay rebuild is writable BEFORE moving any profile-local state out of
+# $old_root. Otherwise a single foreign-owned directory (e.g. a root-owned
+# .mozilla directory) aborts mid-rebuild after earlier files were already moved
+# into the staging dir, risking loss when the next launch cleans stale staging.
+runtime_preflight_carry_profile_state() {
+  local old_root="$1" staging="$2" prefix="$3" manifest_file="$4" dir entry name rel owner
+  runtime_is_windows_shell && return 0
+  dir="$old_root${prefix:+/$prefix}"
+  if [ ! -w "$dir" ]; then
+    owner="$(runtime_entry_owner "$dir")"
+    runtime_remove_overlay "" "$staging"
+    abort "Cannot rebuild overlay: runtime directory '$dir' is not writable (owner: $owner). Fix its ownership or remove it, then retry."
+  fi
+  for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    [ ! -L "$entry" ] || continue
+    name="$(basename "$entry")"
+    rel="${prefix:+$prefix/}$name"
+    [ "$rel" != .runtime-manifest ] || continue
+    if grep -qxF "$rel" "$manifest_file"; then
+      if [ -d "$entry" ] && [ ! -w "$entry" ]; then
+        owner="$(runtime_entry_owner "$entry")"
+        runtime_remove_overlay "" "$staging"
+        abort "Cannot rebuild overlay: runtime directory '$entry' is not writable (owner: $owner). Fix its ownership or remove it, then retry."
+      fi
+      continue
+    fi
+    if [ -e "$staging/$rel" ] || [ -L "$staging/$rel" ]; then
+      [ -d "$entry" ] && [ -d "$staging/$rel" ] && [ ! -L "$staging/$rel" ] || continue
+      runtime_preflight_carry_profile_state "$old_root" "$staging" "$rel" "$manifest_file"
+      continue
+    fi
+    if [ -d "$entry" ] && [ ! -w "$entry" ]; then
+      owner="$(runtime_entry_owner "$entry")"
+      runtime_remove_overlay "" "$staging"
+      abort "Cannot rebuild overlay: runtime path '$entry' is not writable (owner: $owner). Fix its ownership or remove it, then retry."
+    fi
+  done
+}
+
 # Move profile-local files the child wrote into the runtime (Claude's
 # .claude.json, session caches) from the old overlay into the staging tree, so
 # a rebuild never discards them. Links and manifest-declared paths are
@@ -395,6 +440,20 @@ runtime_link_state_list() {
   done
 }
 
+# agy treats an empty file as malformed JSON. Keep the schema-v2 placeholder
+# in auth/ but let agy create its runtime token on first login. The normal
+# reconciliation path picks it up after launch or on the next exec.
+runtime_is_empty_agy_token() {
+  local manifest="$1" relative="$2" path="$3"
+  [ "$relative" = antigravity-oauth-token ] && [ ! -s "$path" ] || return 1
+  if runtime_contract_is_preloaded "$manifest"; then
+    [ "$ADAPTER_LAUNCH_ID" = agy-cli ] || return 1
+  else
+    [ "$(runtime_json_str '.id' "$manifest")" = agy-cli ] || return 1
+  fi
+  [ "$(platform)" = linux ] && [ -f "$path" ] && [ ! -L "$path" ]
+}
+
 # Link the profile's own auth/<rel> files into the staging tree -- the only
 # overlay entries that are profile-local.
 runtime_link_credentials() {
@@ -411,6 +470,7 @@ runtime_link_credentials() {
     auth_path="$profile_dir/auth/$relative"
     mkdir -p "$(dirname "$auth_path")"
     [ -e "$auth_path" ] || : > "$auth_path"
+    runtime_is_empty_agy_token "$manifest" "$relative" "$auth_path" && continue
     runtime_link_path "$auth_path" "$staging/$relative" "profile credential"
   done
 }
@@ -490,7 +550,7 @@ runtime_expected_manifest() {
 
 runtime_overlay_is_current() {
   local manifest="$1" runtime_root="$2" expected actual relative declared expected_source
-  local profile_dir shared_root shared_credential_root state_subdir
+  local profile_dir shared_root shared_credential_root state_subdir parent
   [ ! -L "$runtime_root" ] || return 1
   [ -f "$runtime_root/.runtime-manifest" ] || return 1
   [ ! -L "$runtime_root/.runtime-manifest" ] || return 1
@@ -507,17 +567,28 @@ runtime_overlay_is_current() {
   fi
   while IFS= read -r relative; do
     [ -z "$relative" ] && continue
-    [ -e "$runtime_root/$relative" ] || [ -L "$runtime_root/$relative" ] || return 1
     declared="$relative"
     [ -z "$state_subdir" ] || declared="${relative#${state_subdir}/}"
     if runtime_is_credential_path "$manifest" "$declared"; then
       expected_source="$profile_dir/auth/$declared"
+      if runtime_is_empty_agy_token "$manifest" "$declared" "$expected_source"; then
+        [ ! -L "$profile_dir/auth" ] && [ "$(runtime_file_link_count "$expected_source")" = 1 ] || return 1
+        # agy will create a file here. Never accept a redirected parent.
+        parent="$relative"
+        while [[ "$parent" = */* ]]; do
+          parent="${parent%/*}"
+          [ -d "$runtime_root/$parent" ] && [ ! -L "$runtime_root/$parent" ] || return 1
+        done
+        [ ! -e "$runtime_root/$relative" ] && [ ! -L "$runtime_root/$relative" ] || return 1
+        continue
+      fi
     elif [ -n "$shared_credential_root" ] && runtime_is_shared_credential_path "$manifest" "$declared"; then
       expected_source="$shared_credential_root/$declared"
       [ ! -L "$expected_source" ] || return 1
     else
       expected_source="$shared_root/$declared"
     fi
+    [ -e "$runtime_root/$relative" ] || [ -L "$runtime_root/$relative" ] || return 1
     [ -e "$expected_source" ] || [ -L "$expected_source" ] || return 1
     [ "$runtime_root/$relative" -ef "$expected_source" ] || return 1
   done <<< "$expected"
@@ -625,6 +696,11 @@ runtime_reconcile_profile_credentials_locked() {
     runtime_path="$runtime_root/$runtime_relative"
     if [ -L "$runtime_path" ]; then
       [ "$runtime_path" -ef "$auth_path" ] || abort "Refusing to reconcile credential path $relative: credential path $relative is an unexpected link."
+      # Older overlays linked the empty placeholder. Retire only that link
+      # under the profile lock, after checking its target and parents.
+      if runtime_is_empty_agy_token "$manifest" "$relative" "$auth_path"; then
+        unlink "$runtime_path" || abort "Cannot unlink the empty runtime placeholder for $relative."
+      fi
       continue
     fi
     if [ -e "$runtime_path" ]; then
@@ -636,20 +712,97 @@ runtime_reconcile_profile_credentials_locked() {
         link_count="$(runtime_file_link_count "$runtime_path")"
         [ "$link_count" -le 1 ] || abort "Refusing to reconcile credential path $relative: the runtime replacement has unexpected hardlinks."
       fi
+      if runtime_is_empty_agy_token "$manifest" "$relative" "$runtime_path" && [ -s "$auth_path" ]; then
+        abort "Refusing to replace a saved credential with an empty runtime file for $relative."
+      fi
       mv -f "$runtime_path" "$auth_path" || abort "Cannot persist updated credential path $relative."
       runtime_is_windows_shell || chmod 600 "$auth_path" 2>/dev/null || true
+      runtime_is_empty_agy_token "$manifest" "$relative" "$auth_path" && continue
       runtime_link_path "$auth_path" "$runtime_path" "profile credential"
       continue
     fi
     [ "$phase" = post ] || continue
+    runtime_is_empty_agy_token "$manifest" "$relative" "$auth_path" && continue
     if [ "$child_status" -eq 0 ]; then
       tmp="$(dirname "$auth_path")/.credential-logout.${BASHPID:-$$}.tmp"
       [ ! -e "$tmp" ] && [ ! -L "$tmp" ] || abort "Refusing to replace existing credential staging file '$tmp'."
       (set -C; umask 077; : > "$tmp") 2>/dev/null || abort "Cannot stage logged-out credential path $relative."
       mv -f "$tmp" "$auth_path" || abort "Cannot persist logged-out credential path $relative."
       runtime_is_windows_shell || chmod 600 "$auth_path" 2>/dev/null || true
+      runtime_is_empty_agy_token "$manifest" "$relative" "$auth_path" && continue
     fi
     runtime_link_path "$auth_path" "$runtime_path" "profile credential"
+  done
+}
+
+# Reconcile adapter-declared shared/session filePaths that a child replaced
+# atomically with temp+rename (e.g. agy rewriting settings.json). Promotes a
+# safe regular single-link replacement back into the shared root and restores
+# the managed link so subsequent launches reuse the overlay without rebuilding
+# and without discarding the child's saved file.
+runtime_reconcile_shared_files_locked() {
+  local manifest="$1" profile_dir="$2"
+  local runtime_root="$profile_dir/.runtime" shared_root state_subdir
+  local relative relative_parent runtime_relative runtime_path shared_path link_count
+  [ ! -L "$runtime_root" ] && [ -d "$runtime_root" ] || return 0
+  shared_root="$(runtime_platform_root "$manifest")"
+  [ -n "$shared_root" ] || return 0
+  if runtime_contract_is_preloaded "$manifest"; then
+    state_subdir="$ADAPTER_LAUNCH_STATE_SUBDIR"
+  else
+    state_subdir="$(runtime_json_str '.normalState.runtimeSubdir' "$manifest")"
+  fi
+  [ -z "$state_subdir" ] || runtime_assert_safe_relative "$state_subdir" "runtime subdirectory"
+
+  local paths=()
+  if runtime_contract_is_preloaded "$manifest"; then
+    paths=(
+      "${ADAPTER_LAUNCH_SHARED_PATHS[@]+"${ADAPTER_LAUNCH_SHARED_PATHS[@]}"}"
+      "${ADAPTER_LAUNCH_SESSION_PATHS[@]+"${ADAPTER_LAUNCH_SESSION_PATHS[@]}"}"
+    )
+  else
+    while IFS= read -r relative; do [ -n "$relative" ] && paths+=("$relative"); done < <(runtime_json_arr '.normalState.sharedPaths' "$manifest")
+    while IFS= read -r relative; do [ -n "$relative" ] && paths+=("$relative"); done < <(runtime_json_arr '.normalState.sessionPaths' "$manifest")
+  fi
+
+  for relative in "${paths[@]+"${paths[@]}"}"; do
+    [ -n "$relative" ] || continue
+    runtime_assert_safe_relative "$relative" "shared state"
+    runtime_is_direct_path "$manifest" "$relative" && continue
+    runtime_is_file_path "$manifest" "$relative" || continue
+
+    runtime_relative="$relative"
+    [ -z "$state_subdir" ] || runtime_relative="$state_subdir/$relative"
+    runtime_path="$runtime_root/$runtime_relative"
+    shared_path="$shared_root/$relative"
+
+    # Symlinks (valid or pointing to an old shared root after an adapter change)
+    # and missing entries are left for runtime_overlay_is_current / full rebuild.
+    [ ! -L "$runtime_path" ] || continue
+    [ -e "$runtime_path" ] || continue
+    [ -f "$runtime_path" ] || continue
+    if [ "$runtime_path" -ef "$shared_path" ]; then
+      continue
+    fi
+    relative_parent="$(dirname "$runtime_relative")"
+    [ "$relative_parent" = . ] || runtime_ensure_owned_directory "$runtime_root" "$relative_parent" "runtime shared state"
+    if ! runtime_is_windows_shell; then
+      link_count="$(runtime_file_link_count "$runtime_path")"
+      [ "$link_count" -le 1 ] || abort "Refusing to reconcile shared file $relative: the runtime replacement has unexpected hardlinks."
+    fi
+    # Never overwrite a symlink, directory, or hardlinked backing file in shared_root.
+    [ ! -L "$shared_path" ] || continue
+    if [ -e "$shared_path" ]; then
+      [ -f "$shared_path" ] || continue
+      if ! runtime_is_windows_shell; then
+        link_count="$(runtime_file_link_count "$shared_path")"
+        [ "$link_count" -le 1 ] || continue
+      fi
+    fi
+
+    mkdir -p "$(dirname "$shared_path")"
+    mv -f "$runtime_path" "$shared_path" || abort "Cannot persist updated shared file $relative."
+    runtime_link_path "$shared_path" "$runtime_path" "shared state"
   done
 }
 
@@ -657,6 +810,18 @@ runtime_reconcile_profile_credentials() {
   local manifest="$1" profile_dir="$2" phase="$3" child_status="${4:-0}"
   runtime_with_profile_lock "$profile_dir" "reconcile profile credentials" \
     runtime_reconcile_profile_credentials_locked "$manifest" "$profile_dir" "$phase" "$child_status"
+}
+
+runtime_reconcile_overlay_post_locked() {
+  local manifest="$1" profile_dir="$2" child_status="${3:-0}"
+  runtime_reconcile_profile_credentials_locked "$manifest" "$profile_dir" post "$child_status"
+  runtime_reconcile_shared_files_locked "$manifest" "$profile_dir"
+}
+
+runtime_reconcile_overlay_post() {
+  local manifest="$1" profile_dir="$2" child_status="${3:-0}"
+  runtime_with_profile_lock "$profile_dir" "reconcile profile overlay" \
+    runtime_reconcile_overlay_post_locked "$manifest" "$profile_dir" "$child_status"
 }
 
 # Serialize builds across processes. A current overlay is reused so launching a
@@ -690,6 +855,7 @@ runtime_build_overlay_locked() {
   fi
   if runtime_overlay_manifest_matches "$manifest" "$runtime_root"; then
     runtime_reconcile_profile_credentials_locked "$manifest" "$profile_dir" recover 0
+    runtime_reconcile_shared_files_locked "$manifest" "$profile_dir"
     if runtime_overlay_is_current "$manifest" "$runtime_root"; then
       printf '%s\n' "$runtime_root"
       return
@@ -724,9 +890,11 @@ runtime_build_overlay_locked() {
   runtime_link_credentials "$manifest" "$profile_dir" "$link_root"
   [ -z "$shared_credential_root" ] || runtime_link_shared_credentials "$manifest" "$shared_credential_root" "$link_root"
   runtime_expected_manifest "$manifest" > "$staging/.runtime-manifest"
-  [ ! -d "$runtime_root" ] || [ -L "$runtime_root" ] || \
+  if [ -d "$runtime_root" ] && [ ! -L "$runtime_root" ]; then
+    runtime_preflight_carry_profile_state "$runtime_root" "$staging" "" "$staging/.runtime-manifest"
     runtime_carry_profile_state "$runtime_root" "$staging" "" "$staging/.runtime-manifest"
-  runtime_remove_overlay "$manifest" "$runtime_root"
+  fi
+  runtime_remove_overlay "$manifest" "$runtime_root" || abort "Cannot remove previous runtime overlay '$runtime_root'."
   mv "$staging" "$runtime_root"
   printf '%s\n' "$runtime_root"
 }
@@ -748,51 +916,56 @@ runtime_expand_value() {
 # positional input. The result is returned in RUNTIME_LAUNCH_ARGS.
 RUNTIME_LAUNCH_ARGS=()
 RUNTIME_PROJECT_MCP_ARGS=()
+RUNTIME_PROJECT_MCP_ENV=()
 
 # Codex does not discover a repository's .mcp.json on its own. Translate the
 # project declaration into -c overrides at launch time, keeping the shared
 # ~/.codex/config.toml untouched and allowing each working directory to bring
-# its own MCP servers. Only the nearest .mcp.json in the current directory's
-# ancestor chain is considered.
+# its own MCP servers. Secret env values and HTTP headers are passed via child
+# process environment variables (`env_vars` / `env_http_headers`) whenever
+# possible so they stay out of process argv. Only the nearest .mcp.json in the
+# current directory's ancestor chain is considered.
 runtime_prepare_project_mcp_args() {
-  local tool="$1" directory config server server_key server_type value
+  local tool="$1" config kind payload
   RUNTIME_PROJECT_MCP_ARGS=()
+  RUNTIME_PROJECT_MCP_ENV=()
   [ "$tool" = codex ] || return 0
-  directory="$PWD"
-  while :; do
-    config="$directory/.mcp.json"
-    if [ -f "$config" ]; then break; fi
-    [ "$directory" = / ] && return 0
-    directory="$(dirname "$directory")"
-  done
-  jq -e '.mcpServers | type == "object"' "$config" >/dev/null 2>&1 || return 0
-  while IFS= read -r server; do
-    [ -n "$server" ] || continue
-    server_key="${server//\\/\\\\}"
-    server_key="${server_key//\"/\\\"}"
-    server_type="$(jq -r --arg name "$server" '.mcpServers[$name].type // "stdio"' "$config")"
-    case "$server_type" in
-      stdio)
-        value="$(jq -cn --arg value "$(jq -r --arg name "$server" '.mcpServers[$name].command // empty' "$config")" '$value')"
-        [ "$value" != '""' ] && RUNTIME_PROJECT_MCP_ARGS+=("-c" "mcp_servers.${server_key}.command=${value}")
-        value="$(jq -c --arg name "$server" '.mcpServers[$name].args // []' "$config")"
-        RUNTIME_PROJECT_MCP_ARGS+=("-c" "mcp_servers.${server_key}.args=${value}")
-        value="$(jq -c --arg name "$server" '.mcpServers[$name].env // {}' "$config")"
-        RUNTIME_PROJECT_MCP_ARGS+=("-c" "mcp_servers.${server_key}.env=${value}")
-        ;;
-      http|sse)
-        value="$(jq -cn --arg value "$(jq -r --arg name "$server" '.mcpServers[$name].url // empty' "$config")" '$value')"
-        [ "$value" != '""' ] && RUNTIME_PROJECT_MCP_ARGS+=("-c" "mcp_servers.${server_key}.url=${value}")
-        ;;
+  if ! declare -F mcp_sync_find_project_config >/dev/null 2>&1; then
+    return 0
+  fi
+  config="$(mcp_sync_find_project_config "$PWD" 2>/dev/null || true)"
+  [ -n "$config" ] || return 0
+  while IFS= read -r -d '' kind && IFS= read -r -d '' payload; do
+    case "$kind" in
+      ARG) RUNTIME_PROJECT_MCP_ARGS+=("$payload") ;;
+      ENV) RUNTIME_PROJECT_MCP_ENV+=("$payload") ;;
     esac
-  done < <(jq -r '.mcpServers | keys[]' "$config")
+  done < <(mcp_sync_run_helper emit-codex-project-overrides "$config" 2>/dev/null || true)
+}
+
+runtime_sync_claude_mcp_servers() {
+  local tool="$1" profile_dir="$2" runtime_root="$3" shared_root="$4"
+  if declare -F mcp_sync_for_launch >/dev/null 2>&1; then
+    mcp_sync_for_launch "$tool" "$profile_dir" "$runtime_root" "$shared_root"
+  fi
 }
 
 runtime_prepare_launch_args() {
   local manifest="$1" profile_dir="$2" profile_id="$3" auth_dir="$4" runtime_root="$5" shared_root="$6" adapter_arg user_arg
   shift 6
+  local prepend_args=()
   local adapter_args=()
   RUNTIME_LAUNCH_ARGS=()
+  if runtime_contract_is_preloaded "$manifest"; then
+    for adapter_arg in "${ADAPTER_LAUNCH_PREPEND_ARGS[@]}"; do
+      [ -z "$adapter_arg" ] || prepend_args+=("$(runtime_expand_value "$adapter_arg" "$profile_dir" "$profile_id" "$auth_dir" "$runtime_root" "$shared_root")")
+    done
+  else
+    while IFS= read -r adapter_arg; do
+      [ -z "$adapter_arg" ] || prepend_args+=("$(runtime_expand_value "$adapter_arg" "$profile_dir" "$profile_id" "$auth_dir" "$runtime_root" "$shared_root")")
+    done < <(runtime_json_arr '.isolation.prependArgs' "$manifest")
+  fi
+  [ "${#prepend_args[@]}" -eq 0 ] || RUNTIME_LAUNCH_ARGS+=("${prepend_args[@]}")
   runtime_prepare_project_mcp_args "${ADAPTER_LAUNCH_TOOL:-}"
   [ "${#RUNTIME_PROJECT_MCP_ARGS[@]}" -eq 0 ] || adapter_args+=("${RUNTIME_PROJECT_MCP_ARGS[@]}")
   if runtime_contract_is_preloaded "$manifest"; then
@@ -815,6 +988,29 @@ runtime_prepare_launch_args() {
   if [ "$inserted" = false ]; then
     [ "${#adapter_args[@]}" -eq 0 ] || RUNTIME_LAUNCH_ARGS+=("${adapter_args[@]}")
   fi
+}
+
+# Claude Code only: a profile may hold a one-year token from `claude setup-token`
+# in <profile>/.oauth-token. When present it replaces the stored /login for that
+# launch; otherwise the login is used. An inherited token is always dropped, so a
+# profile opened from another profile's session never runs on that account. The
+# token is exported instead of passed as an `env` argument, which would expose it
+# in the process list. Commands that manage or renew the stored login never get it.
+runtime_apply_claude_oauth_token() {
+  local tool="$1" profile_dir="$2" command="${3:-}" token_file token
+  [ "$tool" = claude-cli ] || return 0
+  unset CLAUDE_CODE_OAUTH_TOKEN
+  case "$command" in auth|doctor|login|logout|setup-token) return 0 ;; esac
+  token_file="$profile_dir/.oauth-token"
+  [ -e "$token_file" ] || [ -L "$token_file" ] || return 0
+  if [ -f "$token_file" ] && [ ! -L "$token_file" ] && [ -r "$token_file" ]; then
+    token="$(tr -d '[:space:]' < "$token_file")"
+    case "$token" in
+      *[!A-Za-z0-9_-]*) ;;
+      sk-ant-oat*) export CLAUDE_CODE_OAUTH_TOKEN="$token"; return 0 ;;
+    esac
+  fi
+  echo "warning: ignoring the invalid .oauth-token of '$tool/$(basename "$profile_dir")'; using its stored login." >&2
 }
 
 # Launch $binary with the adapter's isolation environment. fileOverlay builds
@@ -860,6 +1056,9 @@ runtime_launch_account_overlay() {
     if ! runtime_root="$(runtime_build_overlay "$manifest" "$profile_dir")"; then
       abort "Cannot build the account overlay for '$tool/$(basename "$profile_dir")'. Review the specific filesystem or safety error above."
     fi
+    if declare -F mcp_sync_for_launch >/dev/null 2>&1; then
+      mcp_sync_for_launch "$tool" "$profile_dir" "$runtime_root" "$shared_root"
+    fi
   else
     runtime_root="$shared_root"
   fi
@@ -890,13 +1089,17 @@ runtime_launch_account_overlay() {
   [ -n "$secret_env_var" ] && env_args+=("$secret_env_var=$process_secret")
 
   runtime_prepare_launch_args "$manifest" "$profile_dir" "$profile_id" "$auth_dir" "$runtime_root" "$shared_root" "$@"
+  if [ "${#RUNTIME_PROJECT_MCP_ENV[@]}" -gt 0 ]; then
+    env_args+=("${RUNTIME_PROJECT_MCP_ENV[@]}")
+  fi
+  runtime_apply_claude_oauth_token "$tool" "$profile_dir" "$@"
   if [ "${NINI_MACHINE_EXEC:-false}" = true ]; then
     exec env "${unset_args[@]+"${unset_args[@]}"}" "${env_args[@]+"${env_args[@]}"}" "$binary" "${RUNTIME_LAUNCH_ARGS[@]+"${RUNTIME_LAUNCH_ARGS[@]}"}"
   fi
   local child_status=0 reconcile_status=0
   env "${unset_args[@]+"${unset_args[@]}"}" "${env_args[@]+"${env_args[@]}"}" "$binary" "${RUNTIME_LAUNCH_ARGS[@]+"${RUNTIME_LAUNCH_ARGS[@]}"}" || child_status=$?
   if [ "$mechanism" = fileOverlay ]; then
-    runtime_reconcile_profile_credentials "$manifest" "$profile_dir" post "$child_status" || reconcile_status=$?
+    runtime_reconcile_overlay_post "$manifest" "$profile_dir" "$child_status" || reconcile_status=$?
     [ "$reconcile_status" -eq 0 ] || return "$reconcile_status"
   fi
   return "$child_status"

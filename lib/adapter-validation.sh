@@ -34,8 +34,15 @@ is_safe_adapter_path() {
 # (Windows, default macOS), where 'Auth.json' and 'auth.json' are one file.
 adapter_paths_overlap() {
   local left="${1//\\//}" right="${2//\\//}"
-  left="$(printf '%s' "${left%/}" | tr '[:upper:]' '[:lower:]')"
-  right="$(printf '%s' "${right%/}" | tr '[:upper:]' '[:lower:]')"
+  left="${left%/}"
+  right="${right%/}"
+  if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then
+    left="${left,,}"
+    right="${right,,}"
+  else
+    left="$(printf '%s' "$left" | tr '[:upper:]' '[:lower:]')"
+    right="$(printf '%s' "$right" | tr '[:upper:]' '[:lower:]')"
+  fi
   [ "$left" = "$right" ] || [[ "$left" == "$right"/* ]] || [[ "$right" == "$left"/* ]]
 }
 
@@ -43,8 +50,15 @@ adapter_paths_overlap() {
 # `.credentials.json.before-migration` beside `.credentials.json`.
 adapter_path_is_dot_suffix_backup() {
   local base="${1//\\//}" candidate="${2//\\//}"
-  base="$(printf '%s' "${base%/}" | tr '[:upper:]' '[:lower:]')"
-  candidate="$(printf '%s' "${candidate%/}" | tr '[:upper:]' '[:lower:]')"
+  base="${base%/}"
+  candidate="${candidate%/}"
+  if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then
+    base="${base,,}"
+    candidate="${candidate,,}"
+  else
+    base="$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')"
+    candidate="$(printf '%s' "$candidate" | tr '[:upper:]' '[:lower:]')"
+  fi
   [ "$candidate" != "$base." ] && [[ "$candidate" == "$base."* ]]
 }
 
@@ -62,38 +76,43 @@ validate_adapter_path_list() {
 # overlap (a credential path nested under a shared path would leak).
 validate_adapter_path_separation() {
   local manifest="$1" left_path="$2" left_label="$3" right_path="$4" right_label="$5"
-  local left right
-  while IFS= read -r left; do
-    [ -z "$left" ] && continue
-    while IFS= read -r right; do
-      [ -z "$right" ] && continue
-      if adapter_paths_overlap "$left" "$right"; then
-        adapter_validation_error "$left_label '$left' overlaps $right_label '$right'"
-      fi
-    done < <(jq -r "$right_path // [] | .[]?" "$manifest" 2>/dev/null | tr -d '\r')
-  done < <(jq -r "$left_path // [] | .[]?" "$manifest" 2>/dev/null | tr -d '\r')
+  local line
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    adapter_validation_error "$line"
+  done < <(jq -r --arg ll "$left_label" --arg rl "$right_label" '
+    def norm: gsub("\\\\"; "/") | sub("/$"; "") | ascii_downcase;
+    def overlaps($a; $b):
+      ($a | norm) as $l | ($b | norm) as $r |
+      $l == $r or ($l | startswith($r + "/")) or ($r | startswith($l + "/"));
+    (('"$left_path"' // []) | map(tostring | select(length > 0))) as $lefts |
+    (('"$right_path"' // []) | map(tostring | select(length > 0))) as $rights |
+    $lefts[] as $l |
+    $rights[] as $r |
+    select(overlaps($l; $r)) |
+    "\($ll) \u0027\($l)\u0027 overlaps \($rl) \u0027\($r)\u0027"
+  ' "$manifest" 2>/dev/null | tr -d '\r')
 }
 
 # filePaths, directPaths, migrationPreservePaths, and migrationActivatePaths only classify entries
 # already owned by sharedPaths or sessionPaths. An orphan classification would
 # introduce undeclared state.
 validate_adapter_state_path_membership() {
-  local manifest="$1" jq_path="$2" label="$3" state_path declared normalized_path normalized_declared found
+  local manifest="$1" jq_path="$2" label="$3" state_path
   while IFS= read -r state_path; do
     [ -z "$state_path" ] && continue
     is_safe_adapter_path "$state_path" || continue
-    normalized_path="$(printf '%s' "${state_path//\\//}" | tr '[:upper:]' '[:lower:]')"
-    found=false
-    while IFS= read -r declared; do
-      [ -z "$declared" ] && continue
-      normalized_declared="$(printf '%s' "${declared//\\//}" | tr '[:upper:]' '[:lower:]')"
-      if [ "$normalized_path" = "$normalized_declared" ]; then
-        found=true
-        break
-      fi
-    done < <({ jq -r '.normalState.sharedPaths // [] | .[]?' "$manifest"; jq -r '.normalState.sessionPaths // [] | .[]?' "$manifest"; } 2>/dev/null | tr -d '\r')
-    [ "$found" = true ] || adapter_validation_error "$label '$state_path' must also be declared in sharedPaths or sessionPaths"
-  done < <(jq -r "$jq_path // [] | .[]?" "$manifest" 2>/dev/null | tr -d '\r')
+    adapter_validation_error "$label '$state_path' must also be declared in sharedPaths or sessionPaths"
+  done < <(jq -r '
+    def norm: gsub("\\\\"; "/") | ascii_downcase;
+    (
+      ((.normalState.sharedPaths // []) + (.normalState.sessionPaths // []))
+      | map(tostring | select(length > 0) | {key: norm, value: true})
+      | from_entries
+    ) as $declared |
+    ('"$jq_path"' // [])[]? | tostring | select(length > 0) |
+    select($declared[norm] | not)
+  ' "$manifest" 2>/dev/null | tr -d '\r')
 }
 
 # Reject any {placeholder} outside the known set; an unknown one would expand
@@ -112,14 +131,15 @@ validate_adapter_object_fields() {
   local manifest="$1" path="$2" allowed="$3" label="$4" key
   while IFS= read -r key; do
     [ -z "$key" ] && continue
-    if ! grep -qxF "$key" <<< "$allowed"; then
-      if [ -n "$label" ]; then
-        adapter_validation_error "unsupported field '$label.$key'"
-      else
-        adapter_validation_error "unsupported top-level field '$key'"
-      fi
+    if [ -n "$label" ]; then
+      adapter_validation_error "unsupported field '$label.$key'"
+    else
+      adapter_validation_error "unsupported top-level field '$key'"
     fi
-  done < <(jq -r "$path // {} | keys[]?" "$manifest" 2>/dev/null | tr -d '\r')
+  done < <(jq -r --arg allowed "$allowed" '
+    ($allowed | split("\n") | map(select(length > 0) | {key: ., value: true}) | from_entries) as $ok |
+    ('"$path"' // {}) | keys[]? | select($ok[.] | not)
+  ' "$manifest" 2>/dev/null | tr -d '\r')
 }
 
 validate_adapter_fields() {
@@ -131,7 +151,7 @@ validate_adapter_fields() {
     top_level+=$'\naccount\nnormalState\nsharedCredentialState\nconcurrency\nsupport'
   fi
   validate_adapter_object_fields "$manifest" '.' "$top_level" ''
-  validate_adapter_object_fields "$manifest" '.isolation' $'strategy\nmode\nenv\nclearEnv\nargs\nshareFromRealHome' 'isolation'
+  validate_adapter_object_fields "$manifest" '.isolation' $'strategy\nmode\nenv\nclearEnv\nargs\nprependArgs\nshareFromRealHome' 'isolation'
   if [ "$schema_version" -eq 1 ]; then
     validate_adapter_object_fields "$manifest" '.share' $'systemHome\nlinkable\nneverLink' 'share'
     validate_adapter_object_fields "$manifest" '.session' $'portable\npaths\ncredentials\nreason\nresumeHint' 'session'

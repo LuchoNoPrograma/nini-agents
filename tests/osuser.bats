@@ -28,10 +28,53 @@ setup() {
   export USERPROFILE="$HOME"
   export APPDATA="$HOME/AppData/Roaming"
   export LOCALAPPDATA="$HOME/AppData/Local"
-  # The REAL agy-cli adapter (osUserCredentialStore, foreground, sharedPaths).
+  # Inline osUserCredentialStore fixture shaped like a foreground CLI adapter.
   FIXTURE_ADAPTER="$MULTICLI_SCRATCH/tools/agy-cli"
   mkdir -p "$FIXTURE_ADAPTER"
-  cp "$MULTICLI_REPO_ROOT/ai-tools/agy-cli/adapter.json" "$FIXTURE_ADAPTER/adapter.json"
+  cat > "$FIXTURE_ADAPTER/adapter.json" <<'JSON'
+{
+  "schemaVersion": 2,
+  "id": "agy-cli",
+  "displayName": "Fixture OS-user CLI",
+  "kind": "cli",
+  "binary": {
+    "windows": ["agy"],
+    "macos": ["agy"],
+    "linux": ["agy"]
+  },
+  "isolation": {
+    "strategy": "accountOverlay",
+    "mode": "foreground",
+    "env": {},
+    "clearEnv": []
+  },
+  "account": {
+    "mechanism": "osUserCredentialStore",
+    "credentialFiles": [],
+    "credentialPrecedence": ["Fixed OS credential"],
+    "logoutScope": "osUser"
+  },
+  "normalState": {
+    "root": {
+      "windows": "%USERPROFILE%\\.gemini\\antigravity-cli",
+      "macos": "$HOME/.gemini/antigravity-cli",
+      "linux": "$HOME/.gemini/antigravity-cli"
+    },
+    "sharedPaths": ["settings.json", "plugins", "skills"],
+    "sessionPaths": [],
+    "filePaths": ["settings.json"],
+    "unsafePaths": []
+  },
+  "concurrency": { "level": "multiWriter", "singletonScope": "osUser" },
+  "support": {
+    "windows": { "level": "supported", "reason": "OS-user isolation" },
+    "macos": { "level": "unsupported", "reason": "fixture" },
+    "linux": { "level": "unsupported", "reason": "fixture" }
+  },
+  "install": "https://example.invalid",
+  "versionCommand": ["--version"]
+}
+JSON
   FIXTURE_PROFILE_DIR="$MULTICLI_HOME/agy-cli/work"
   mkdir -p "$FIXTURE_PROFILE_DIR"
   jq -n --arg id "$FIXTURE_PROFILE_ID" \

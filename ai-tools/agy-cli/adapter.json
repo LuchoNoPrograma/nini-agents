@@ -10,26 +10,40 @@
     ],
     "macos": [
       "$HOME/.local/bin/agy",
+      "$HOME/.gemini/antigravity-cli/bin/agy",
       "agy"
     ],
     "linux": [
       "$HOME/.local/bin/agy",
+      "$HOME/.gemini/antigravity-cli/bin/agy",
       "agy"
     ]
   },
   "isolation": {
     "strategy": "accountOverlay",
     "mode": "foreground",
-    "env": {},
-    "clearEnv": []
+    "env": {
+      "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+      "ANTIGRAVITY_CREDENTIAL_SCOPE": "{profileId}"
+    },
+    "clearEnv": [
+      "GEMINI_API_KEY",
+      "AGY_ADC_AUTH"
+    ],
+    "prependArgs": [
+      "--gemini_dir",
+      "{runtimeRoot}/.gemini"
+    ]
   },
   "account": {
-    "mechanism": "osUserCredentialStore",
-    "credentialFiles": [],
-    "credentialPrecedence": [
-      "Fixed gemini/antigravity OS credential"
+    "mechanism": "fileOverlay",
+    "credentialFiles": [
+      "antigravity-oauth-token"
     ],
-    "logoutScope": "osUser"
+    "credentialPrecedence": [
+      "antigravity-oauth-token"
+    ],
+    "logoutScope": "profile"
   },
   "normalState": {
     "root": {
@@ -37,33 +51,61 @@
       "macos": "$HOME/.gemini/antigravity-cli",
       "linux": "$HOME/.gemini/antigravity-cli"
     },
+    "runtimeSubdir": ".gemini/antigravity-cli",
     "sharedPaths": [
       "settings.json",
       "plugins",
       "skills"
     ],
-    "sessionPaths": [],
+    "sessionPaths": [
+      "conversations",
+      "brain",
+      "history.jsonl"
+    ],
+    "runtimePaths": [
+      "annotations",
+      "bin",
+      "builtin",
+      "cache",
+      "cli.log",
+      "conversation_summaries.db",
+      "conversation_summaries.db-shm",
+      "conversation_summaries.db-wal",
+      "crashes",
+      "daemon",
+      "implicit",
+      "installation_id",
+      "jetbox_summaries_proto.pb",
+      "jetski_state.pbtxt",
+      "last_check.timestamp",
+      "log",
+      "persistent_terminals",
+      "presence",
+      "updater",
+      "voice_chats"
+    ],
     "filePaths": [
-      "settings.json"
+      "settings.json",
+      "history.jsonl"
     ],
     "unsafePaths": []
   },
   "concurrency": {
     "level": "multiWriter",
-    "singletonScope": "osUser"
+    "singletonScope": "none"
   },
   "support": {
     "windows": {
-      "level": "supported",
-      "reason": "OS-user isolation; elevated terminal required"
+      "level": "unsupported",
+      "reason": "File-based bypass for Windows Credential Manager is not verified for agy."
     },
     "macos": {
       "level": "unsupported",
-      "reason": "Owned-user macOS login Keychain isolation is not yet proven by an authenticated run."
+      "reason": "File-based Keychain bypass on macOS is not verified for agy."
     },
     "linux": {
-      "level": "unsupported",
-      "reason": "Owned-user Linux Secret Service session isolation is not yet implemented and verified."
+      "level": "supported",
+      "reason": "file overlay via --gemini_dir and AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 (antigravity-oauth-token)"
     }
   },
   "install": "https://antigravity.google/docs/cli/install",

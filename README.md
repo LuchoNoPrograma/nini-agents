@@ -75,7 +75,7 @@ nini-agents claude-cli/work
 
 | AI tool | ID | Platforms | Account boundary |
 |---|---|---|---|
-| [AGY CLI](docs/adapters/agy-cli.md) | `agy-cli` | Windows | OS user |
+| [AGY CLI](docs/adapters/agy-cli.md) | `agy-cli` | Linux | File overlay |
 | [Antigravity](docs/adapters/antigravity.md) | `antigravity` | Windows | OS user |
 | [Claude Code](docs/adapters/claude-cli.md) | `claude-cli` | Windows, Linux, macOS API keys | File overlay |
 | [Codex CLI](docs/adapters/codex.md) | `codex` | Windows, macOS, Linux | File overlay |
