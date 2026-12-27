@@ -229,3 +229,44 @@ assert_no_private_data() {
   [ "$status" -eq 0 ]
   printf '%s' "$output" | jq -e '.data.templates | all(.name != "linked")' >/dev/null
 }
+
+@test "list JSON sizes a large profile exactly without one stat process per file" {
+  local bulk="$MULTICLI_HOME/codex/work/sessions/2026 archive"
+  local i=0 file expected=0 real_stat trace fake_bin calls
+  mkdir -p "$bulk"
+  while [ "$i" -lt 60 ]; do
+    printf '%s' 'abcde' > "$bulk/rollout $i.jsonl"
+    i=$((i + 1))
+  done
+  # A symlinked file must stay out of the total: its target lives outside the profile.
+  printf '%s' 'outside-profile-content' > "$MULTICLI_SCRATCH/outside.txt"
+  make_symlink "$MULTICLI_SCRATCH/outside.txt" "$bulk/outside-link.txt" || true
+  while IFS= read -r -d '' file; do
+    expected=$((expected + $(wc -c < "$file")))
+  done < <(find "$MULTICLI_HOME/codex/work" -type f -print0)
+
+  real_stat="$(command -v stat)"
+  trace="$MULTICLI_SCRATCH/stat.trace"
+  fake_bin="$MULTICLI_SCRATCH/counting-bin"
+  mkdir -p "$fake_bin"
+  : > "$trace"
+  cat > "$fake_bin/stat" <<'COUNTING_STAT'
+#!/usr/bin/env bash
+printf 'stat\n' >> "${STAT_TRACE:?}"
+exec "${REAL_STAT:?}" "$@"
+COUNTING_STAT
+  chmod +x "$fake_bin/stat"
+
+  run env PATH="$fake_bin:$PATH" REAL_STAT="$real_stat" STAT_TRACE="$trace" \
+    "$MULTICLI_BIN" list --json
+
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | jq -e --argjson expected "$expected" '
+    .data.profiles | any(.tool == "codex" and .name == "work" and .sizeBytes == $expected)
+  ' >/dev/null
+  calls="$(wc -l < "$trace" | tr -d ' ')"
+  [ "$calls" -le 20 ] || {
+    printf 'list spawned %s stat processes for a 60-file profile\n' "$calls" >&3
+    return 1
+  }
+}

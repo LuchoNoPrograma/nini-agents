@@ -687,12 +687,17 @@ function Get-AccountOverlayLaunchPlan {
         }
         $environment[$Adapter.account.secret.environmentVariable] = $secret
     }
+    $prependArgs = @()
+    foreach ($argument in @(Get-RuntimeProperty -Object $Adapter.isolation -Name 'prependArgs')) {
+        if ($null -eq $argument -or $argument -eq '') { continue }
+        $prependArgs += Expand-RuntimeValue -Value ([string]$argument) -ProfileDir $ProfileDir -ProfileId $metadata.profileId -AuthDir $authDir -RuntimeRoot $runtimeRoot -SharedRoot $sharedRoot
+    }
     $adapterArgs = @()
     foreach ($argument in @(Get-RuntimeProperty -Object $Adapter.isolation -Name 'args')) {
         if ($null -eq $argument -or $argument -eq '') { continue }
         $adapterArgs += Expand-RuntimeValue -Value ([string]$argument) -ProfileDir $ProfileDir -ProfileId $metadata.profileId -AuthDir $authDir -RuntimeRoot $runtimeRoot -SharedRoot $sharedRoot
     }
-    $launchArgs = @()
+    $launchArgs = @($prependArgs)
     $adapterArgsInserted = $false
     foreach ($argument in @($BinaryArgs)) {
         if (-not $adapterArgsInserted -and $argument -eq '--') {

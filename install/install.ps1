@@ -118,6 +118,7 @@ $scriptPath = Join-Path $InstallDir 'nini-agents.ps1'
 if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
     throw "$InstallDir does not contain the nini-agents PowerShell entrypoint."
 }
+$entryPath = Join-Path $InstallDir 'nini-agents-entry.ps1'
 
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
@@ -126,7 +127,7 @@ Install-Jq -BinDir $BinDir
 $wrapperPath = Join-Path $BinDir 'nini-agents.cmd'
 @"
 @echo off
-powershell.exe -ExecutionPolicy Bypass -File "$scriptPath" %*
+powershell.exe -ExecutionPolicy Bypass -File "$entryPath" %*
 "@ | Set-Content -Path $wrapperPath -Encoding ASCII
 $legacyWrapperPath = Join-Path $BinDir 'multi-cli.cmd'
 @"

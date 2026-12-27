@@ -36,6 +36,7 @@ Shared root: `%USERPROFILE%\.gemini` (Windows), `~/.gemini` (macOS/Linux).
 
 - Config: `settings.json`, `trustedFolders.json`, `installation_id`, `keybindings.json`, `policy_integrity.json`, `projects.json`, `commands/`, `skills/`, `policies/`, `agents/`, `acknowledgments/`.
 - Sessions: `history/`, `tmp/`.
+- Shared MCP servers: on interactive Bash launches (and via `nini-agents mcp sync`), `$MULTICLI_HOME/.shared/mcp.json` (falling back read-only to `~/.claude.json`) is merged strictly under `mcpServers` in `~/.gemini/settings.json` while preserving all other user settings. Streamable HTTP servers are translated to `httpUrl`. When launching inside a repository with `.mcp.json`, the profile's `{runtimeRoot}/.gemini/settings.json` receives the merged global + project servers without modifying `~/.gemini/settings.json` or the repository tree.
 
 ## Known limitations
 

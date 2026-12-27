@@ -36,6 +36,8 @@ source "$SCRIPT_DIR/lib/multicli-osuser.sh"
 source "$SCRIPT_DIR/lib/cli-json.sh"
 # shellcheck source=lib/codex-permissions.sh
 source "$SCRIPT_DIR/lib/codex-permissions.sh"
+# shellcheck source=lib/mcp-sync.sh
+source "$SCRIPT_DIR/lib/mcp-sync.sh"
 
 # Skip automatic session seeding when the base state exceeds this size.
 SEED_MAX_BYTES=$((500 * 1024 * 1024))
@@ -121,6 +123,7 @@ ADAPTER_LAUNCH_ENV_KEYS=()
 ADAPTER_LAUNCH_ENV_VALUES=()
 ADAPTER_LAUNCH_CLEAR_ENV=()
 ADAPTER_LAUNCH_ARGS=()
+ADAPTER_LAUNCH_PREPEND_ARGS=()
 ADAPTER_LAUNCH_CREDENTIAL_PATHS=()
 ADAPTER_LAUNCH_SHARED_PATHS=()
 ADAPTER_LAUNCH_SESSION_PATHS=()
@@ -159,6 +162,7 @@ load_adapter_launch_contract() {
   ADAPTER_LAUNCH_ENV_VALUES=()
   ADAPTER_LAUNCH_CLEAR_ENV=()
   ADAPTER_LAUNCH_ARGS=()
+  ADAPTER_LAUNCH_PREPEND_ARGS=()
   ADAPTER_LAUNCH_CREDENTIAL_PATHS=()
   ADAPTER_LAUNCH_SHARED_PATHS=()
   ADAPTER_LAUNCH_SESSION_PATHS=()
@@ -191,6 +195,7 @@ load_adapter_launch_contract() {
       env:*) ADAPTER_LAUNCH_ENV_KEYS+=("$name"); ADAPTER_LAUNCH_ENV_VALUES+=("$value") ;;
       clear:*) ADAPTER_LAUNCH_CLEAR_ENV+=("$name") ;;
       arg:*) ADAPTER_LAUNCH_ARGS+=("$name") ;;
+      prepend-arg:*) ADAPTER_LAUNCH_PREPEND_ARGS+=("$name") ;;
       credential:*) ADAPTER_LAUNCH_CREDENTIAL_PATHS+=("$name") ;;
       shared:*) ADAPTER_LAUNCH_SHARED_PATHS+=("$name") ;;
       session:*) ADAPTER_LAUNCH_SESSION_PATHS+=("$name") ;;
@@ -224,6 +229,7 @@ load_adapter_launch_contract() {
       ((.isolation.env // {} | to_entries[]) | row("env"; .key; .value)),
       ((.isolation.clearEnv // [])[] | row("clear"; .; "")),
       ((.isolation.args // [])[] | row("arg"; .; "")),
+      ((.isolation.prependArgs // [])[] | row("prepend-arg"; .; "")),
       ((.account.credentialFiles // [])[] | row("credential"; .; "")),
       ((.normalState.sharedPaths // [])[] | row("shared"; .; "")),
       ((.normalState.sessionPaths // [])[] | row("session"; .; "")),
@@ -348,7 +354,7 @@ validate_adapter_launch_contract() {
     done
   done
 
-  for value in "$ADAPTER_LAUNCH_ROOT_RAW" "${ADAPTER_LAUNCH_ENV_VALUES[@]}" "${ADAPTER_LAUNCH_ARGS[@]}"; do
+  for value in "$ADAPTER_LAUNCH_ROOT_RAW" "${ADAPTER_LAUNCH_ENV_VALUES[@]}" "${ADAPTER_LAUNCH_ARGS[@]}" "${ADAPTER_LAUNCH_PREPEND_ARGS[@]}"; do
     remaining="$value"
     while [[ "$remaining" =~ (\{[A-Za-z][A-Za-z0-9_]*\}) ]]; do
       placeholder="${BASH_REMATCH[1]}"
@@ -371,12 +377,16 @@ launch_paths_overlap() {
   [[ "$left" = "$right" || "$left" = "$right"/* || "$right" = "$left"/* ]]
 }
 
-# Expand the path tokens adapters use for per-OS roots: $HOME/~ everywhere,
-# %USERPROFILE%/%APPDATA%/%LOCALAPPDATA% on Windows only.
+# Expand the path tokens adapters use for per-OS roots and binary candidates:
+# $HOME/~ everywhere, $NVM_BIN when NVM is active, and Windows variables only
+# on Windows.
 resolve_path_token() {
   local p="$1"
   p="${p//\$HOME/$HOME}"
   p="${p//\~/$HOME}"
+  if [ -n "${NVM_BIN:-}" ]; then
+    p="${p//\$NVM_BIN/$NVM_BIN}"
+  fi
   if [ "$(platform)" = windows ]; then
     p="${p//%USERPROFILE%/${USERPROFILE:-$HOME}}"
     p="${p//%APPDATA%/${APPDATA:-}}"
@@ -1116,7 +1126,7 @@ cmd_new() {
   echo "Created profile $spec ($display, strategy=$strategy$mode_note)"
   if ! alias_dir_in_path; then
     echo ""
-    echo "Tip: add $(alias_dir) to PATH to use '$TOOL-$NAME' as a command."
+    echo "Tip: add $(alias_dir) to PATH to use '$(alias_command_name "$TOOL" "$NAME")' as a command."
   fi
 }
 
@@ -1205,6 +1215,15 @@ cmd_rename() {
   [ -d "$odir" ] || abort "Profile '$old' does not exist"
   [ -d "$ndir" ] && abort "Profile '$new' already exists"
   mv "$odir" "$ndir"
+  # Runtime overlays use absolute links into the profile itself; repoint them
+  # so the renamed profile does not keep links to the old directory.
+  local link target
+  while IFS= read -r -d '' link; do
+    target="$(readlink "$link")"
+    case "$target" in
+      "$odir"|"$odir"/*) ln -sfn "$ndir${target#"$odir"}" "$link" ;;
+    esac
+  done < <(find "$ndir" -type l -print0)
   remove_shell_alias "$ot" "$on"; remove_shortcut "$ot" "$on"
   create_shell_alias "$nt" "$nn"; create_shortcut "$nt" "$nn"
   echo "Renamed '$old' to '$new'"
@@ -1242,16 +1261,33 @@ cmd_clone() {
   echo "Cloned '$src' to '$dest'"
 }
 
-# MCP subcommands must enter through the same profile launch path as sessions.
-# Inheriting CODEX_HOME alone does not inherit the adapter's credential policy.
+# MCP management:
+# - `nini-agents mcp sync [--global-only] [--source <path>]` projects the shared
+#   global MCP configuration to Claude Code, Codex CLI, Antigravity CLI, and Gemini CLI.
+# - `nini-agents mcp bootstrap [--no-profiles] [--source <path>]` consolidates
+#   existing global MCP declarations into the shared source without printing secrets.
+# - `nini-agents mcp codex/<profile> [--] <command> [args...]` runs Codex MCP
+#   subcommands through the profile launch boundary.
 cmd_mcp() {
   local spec="${1:-}"
-  [ -n "$spec" ] || abort "Usage: nini-agents mcp codex/<profile> [--] <command> [args...]"
+  case "$spec" in
+    sync)
+      shift
+      mcp_sync_all "$@"
+      return
+      ;;
+    bootstrap)
+      shift
+      mcp_sync_bootstrap "$@"
+      return
+      ;;
+  esac
+  [ -n "$spec" ] || abort "Usage: nini-agents mcp <sync|bootstrap|codex/<profile>> ..."
   shift
   if [ "${1:-}" = -- ]; then shift; fi
   [ "$#" -gt 0 ] || abort "Usage: nini-agents mcp codex/<profile> [--] <command> [args...]"
   split_profile_spec "$spec"
-  [ "$TOOL" = codex ] || abort "MCP management currently requires a Codex profile (codex/<profile>)."
+  [ "$TOOL" = codex ] || abort "MCP management currently requires a Codex profile (codex/<profile>), 'sync', or 'bootstrap'."
   NINI_MACHINE_EXEC=true
   cmd_launch "$spec" mcp "$@"
 }
@@ -1308,15 +1344,40 @@ cmd_auth() {
 # Aliases & shortcuts
 # =============================================================================
 
-# Write <tool>-<name> (and, if free, <name>) alias scripts into the alias dir.
+# Command name of a profile's canonical alias. Claude Code and Antigravity CLI
+# profiles drop the "-cli" suffix so `claude-cli/work` is launched as
+# `claude-work` and `agy-cli/luis` as `agy-luis`.
+alias_command_name() {
+  case "$1" in
+    agy-cli) printf 'agy-%s\n' "$2" ;;
+    claude-cli) printf 'claude-%s\n' "$2" ;;
+    *) printf '%s-%s\n' "$1" "$2" ;;
+  esac
+}
+
+# Default pass-through flags appended to generated interactive shell aliases
+# (matching Nini Hub's managed terminal launches). Machine `exec` calls are
+# unaffected because these flags live only in the shell alias wrapper.
+alias_default_launch_args() {
+  case "$1" in
+    codex) printf '%s\n' '-- --ask-for-approval never' ;;
+    agy-cli) printf '%s\n' '-- --dangerously-skip-permissions' ;;
+    claude-cli) printf '%s\n' '-- --permission-mode bypassPermissions' ;;
+  esac
+}
+
+# Write the canonical alias (see alias_command_name) and, if free, <name>
+# alias scripts into the alias dir.
 # The generated script execs this launcher with the profile spec. Paths are
 # written inside double quotes -- never printf %q, which backslash-escapes
 # spaces that bash then passes through literally inside "...".
 create_shell_alias() {
   local tool="$1" name="$2"
   local adir="$(alias_dir)"
-  local apath="$adir/$tool-$name"
+  local apath="$adir/$(alias_command_name "$tool" "$name")"
   local launcher="$SCRIPT_DIR/nini-agents"
+  local default_args="$(alias_default_launch_args "$tool")"
+  local exec_line="exec \"$launcher\" launch \"$tool/$name\"${default_args:+ $default_args} \"\$@\""
   local short_alias="$adir/$name" temporary
   [ ! -L "$adir" ] || { echo "Alias directory is a symbolic link: $adir" >&2; return 1; }
   mkdir -p "$adir" || return 1
@@ -1329,7 +1390,7 @@ create_shell_alias() {
   cat > "$temporary" <<ALIAS
 #!/usr/bin/env bash
 export MULTICLI_HOME=$(printf '%q' "$BASE")
-exec "$launcher" launch "$tool/$name" "\$@"
+$exec_line
 ALIAS
   chmod +x "$temporary" || { rm -f "$temporary"; return 1; }
   mv "$temporary" "$apath" || { rm -f "$temporary"; return 1; }
@@ -1339,7 +1400,7 @@ ALIAS
     cat > "$temporary" <<ALIAS
 #!/usr/bin/env bash
 export MULTICLI_HOME=$(printf '%q' "$BASE")
-exec "$launcher" launch "$tool/$name" "\$@"
+$exec_line
 ALIAS
     chmod +x "$temporary" || { rm -f "$temporary"; return 1; }
     if ln "$temporary" "$short_alias"; then
@@ -1356,8 +1417,15 @@ ALIAS
 
 remove_shell_alias() {
   local tool="$1" name="$2"
-  local apath="$(alias_dir)/$tool-$name"
+  local apath="$(alias_dir)/$(alias_command_name "$tool" "$name")"
   [ -f "$apath" ] && rm -f "$apath"
+
+  # Profiles created before alias_command_name keep a <tool>-<name> alias.
+  local legacy_alias="$(alias_dir)/$tool-$name"
+  if [ "$legacy_alias" != "$apath" ] && [ -f "$legacy_alias" ] &&
+    grep -qF "$tool/$name" "$legacy_alias" 2>/dev/null; then
+    rm -f "$legacy_alias"
+  fi
 
   local short_alias="$(alias_dir)/$name"
   if [ -f "$short_alias" ] && grep -qF "$tool/$name" "$short_alias" 2>/dev/null; then
@@ -1607,6 +1675,9 @@ launch_isolated() {
   local mode
   mode="$(json_str '.isolation.mode' "$apath")"
   runtime_prepare_launch_args "$apath" "$pdir" "$profile_id" "$pdir/auth" "$pdir" "$pdir" "$@"
+  if [ "${#RUNTIME_PROJECT_MCP_ENV[@]}" -gt 0 ]; then
+    env_args+=("${RUNTIME_PROJECT_MCP_ENV[@]}")
+  fi
   local launch_env=()
   case "$mechanism" in
     fileOverlay|processSecret)
@@ -1637,6 +1708,7 @@ launch_isolated() {
       esac
       ;;
   esac
+  runtime_apply_claude_oauth_token "$tool" "$pdir" "$@"
   if [ "$mode" = detached ]; then
     env "${unset_args[@]+"${unset_args[@]}"}" "${launch_env[@]+"${launch_env[@]}"}" "$binary" "${RUNTIME_LAUNCH_ARGS[@]+"${RUNTIME_LAUNCH_ARGS[@]}"}" \
       > "$pdir/.isolated-launch.log" 2>&1 &
@@ -1874,14 +1946,16 @@ folder_size() {
 # Logical bytes in regular files. Symlinks are not followed, so a JSON query
 # cannot escape the requested profile or template tree.
 folder_size_bytes() {
-  local p="$1" total=0 f bytes
+  local p="$1"
   [ -d "$p" ] || { printf '0\n'; return; }
-  while IFS= read -r -d '' f; do
-    bytes="$(stat -c '%s' "$f" 2>/dev/null || stat -f '%z' "$f" 2>/dev/null || printf '0')"
-    case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
-    total=$((total + bytes))
-  done < <(find "$p" -type f -print0 2>/dev/null)
-  printf '%s\n' "$total"
+  # find batches the files into a few stat processes. One stat per file made
+  # `list` take tens of seconds on profiles holding thousands of session files.
+  # A file that vanishes mid-walk is skipped instead of failing the query.
+  if stat -c '%s' "$p" >/dev/null 2>&1; then
+    find "$p" -type f -exec stat -c '%s' {} + 2>/dev/null || true
+  else
+    find "$p" -type f -exec stat -f '%z' {} + 2>/dev/null || true
+  fi | awk '/^[0-9]+$/ { total += $1 } END { printf "%.0f\n", total + 0 }'
 }
 
 profile_has_auth_file() {
@@ -1945,7 +2019,8 @@ json_profile_data() {
           schema_version=1
           [ -f "$pdir/.profile.json" ] && schema_version=2
           size="$(folder_size_bytes "$pdir")"
-          if profile_has_auth_file "$pdir" "$schema_version" ${credential_paths[@]+"${credential_paths[@]}"}; then
+          if profile_has_auth_file "$pdir" "$schema_version" ${credential_paths[@]+"${credential_paths[@]}"} || \
+             { [ "$tname" = claude-cli ] && [ -f "$pdir/.oauth-token" ] && [ ! -L "$pdir/.oauth-token" ] && [ -s "$pdir/.oauth-token" ]; }; then
             has_auth_file=true
           else
             has_auth_file=false
@@ -2668,7 +2743,7 @@ EXAMPLES
   nini-agents launch codex/acme -- exec --search "fix the build"
   nini-agents exec codex/acme -- app-server --stdio
   nini-agents continue codex acme backup   # resume a rate-limited chat under another profile
-  claude-cli-work          # via auto-generated alias on \$PATH
+  claude-work              # via auto-generated alias on \$PATH
 
 HELP
 }

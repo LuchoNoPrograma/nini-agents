@@ -625,3 +625,19 @@ JSON
   [ "$status" -eq 0 ]
   [ "$output" = "windows" ]
 }
+
+@test "agy-cli adapter isolates via --gemini_dir prependArgs without overriding HOME" {
+  run bash "$VALIDATOR" "$MULTICLI_REPO_ROOT/ai-tools"
+  [ "$status" -eq 0 ]
+
+  local agy="$MULTICLI_REPO_ROOT/ai-tools/agy-cli/adapter.json"
+  run jq -e '
+    .isolation.prependArgs == ["--gemini_dir", "{runtimeRoot}/.gemini"] and
+    .isolation.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE == "1" and
+    .isolation.env.ANTIGRAVITY_CREDENTIAL_SCOPE == "{profileId}" and
+    (.isolation.env | has("HOME") | not) and
+    (.isolation.env | has("XDG_CONFIG_HOME") | not) and
+    (.isolation.env | has("DBUS_SESSION_BUS_ADDRESS") | not)
+  ' "$agy"
+  [ "$status" -eq 0 ]
+}

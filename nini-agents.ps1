@@ -969,7 +969,7 @@ function New-Profile {
         if ($userPath -notlike "*$aliasDir*") {
             [Environment]::SetEnvironmentVariable('PATH', "$aliasDir;$userPath", 'User')
             $env:PATH = "$aliasDir;$env:PATH"
-            Write-Host "Added $aliasDir to user PATH. Restart your terminal to use '$($p.Name)' or '$($p.Tool)-$($p.Name)' as a command."
+            Write-Host "Added $aliasDir to user PATH. Restart your terminal to use '$($p.Name)' or '$(Get-AliasCommandName $p.Tool $p.Name)' as a command."
         } else {
             Write-Host "$aliasDir is already in PATH."
         }
@@ -1151,13 +1151,24 @@ function Copy-ProfileTo {
 # Aliases & shortcuts
 # =============================================================================
 
-# Write <tool>-<name>.cmd (and, if free, <name>.cmd) alias shims into the
-# alias dir; each runs this launcher with the profile spec.
+# Command name of a profile's canonical alias. Claude Code and Antigravity CLI
+# profiles drop the "-cli" suffix so `claude-cli/work` is launched as
+# `claude-work` and `agy-cli/luis` as `agy-luis`.
+function Get-AliasCommandName {
+    param([string]$Tool, [string]$Name)
+    if ($Tool -eq 'agy-cli') { return "agy-$Name" }
+    if ($Tool -eq 'claude-cli') { return "claude-$Name" }
+    return "$Tool-$Name"
+}
+
+# Write the canonical alias (see Get-AliasCommandName) and, if free,
+# <name>.cmd alias shims into the alias dir; each runs this launcher with the
+# profile spec.
 function New-AliasScript {
     param([string]$Tool, [string]$Name)
     $aliasDir = Get-AliasDir
     New-Item -ItemType Directory -Force -Path $aliasDir | Out-Null
-    $aliasPath = Join-Path $aliasDir "$Tool-$Name.cmd"
+    $aliasPath = Join-Path $aliasDir "$(Get-AliasCommandName $Tool $Name).cmd"
     $scriptPath = $PSCommandPath
     $profileRoot = $BASE -replace '%', '%%'
 @"
@@ -1180,8 +1191,16 @@ powershell.exe -ExecutionPolicy Bypass -File "$scriptPath" launch $Tool/$Name %*
 # profile (another tool may have claimed the same short name first).
 function Remove-AliasScript {
     param([string]$Tool, [string]$Name)
-    $aliasPath = Join-Path (Get-AliasDir) "$Tool-$Name.cmd"
+    $aliasPath = Join-Path (Get-AliasDir) "$(Get-AliasCommandName $Tool $Name).cmd"
     if (Test-Path $aliasPath) { Remove-Item -Force $aliasPath }
+    # Profiles created before Get-AliasCommandName keep a <tool>-<name> alias.
+    $legacyAliasPath = Join-Path (Get-AliasDir) "$Tool-$Name.cmd"
+    if ($legacyAliasPath -ne $aliasPath -and (Test-Path $legacyAliasPath)) {
+        $content = Get-Content $legacyAliasPath -Raw -ErrorAction SilentlyContinue
+        if ($content -and $content.Contains("$Tool/$Name")) {
+            Remove-Item -Force $legacyAliasPath
+        }
+    }
     $shortAliasPath = Join-Path (Get-AliasDir) "$Name.cmd"
     if (Test-Path $shortAliasPath) {
         $content = Get-Content $shortAliasPath -Raw -ErrorAction SilentlyContinue
@@ -1353,6 +1372,30 @@ function Start-LaunchPlan {
     }
 }
 
+# A Claude Code profile can hold a one-year token from `claude setup-token` in
+# <profile>\.oauth-token. When present it replaces the stored /login for that
+# launch. An inherited token is always dropped, and login commands never receive
+# one. Mirrors runtime_apply_claude_oauth_token in lib/multicli-runtime.sh.
+function Set-ClaudeOAuthToken {
+    param($Adapter, [string]$ProfileDir, [string[]]$BinaryArgs, $Plan)
+    if ($Adapter.id -ne 'claude-cli') { return }
+    $variable = 'CLAUDE_CODE_OAUTH_TOKEN'
+    $Plan.ClearEnvironment = @($Plan.ClearEnvironment) + @($variable)
+    $command = @($BinaryArgs) | Select-Object -First 1
+    if (@('auth', 'doctor', 'login', 'logout', 'setup-token') -ccontains $command) { return }
+    $item = Get-Item -LiteralPath (Join-Path $ProfileDir '.oauth-token') -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return }
+    if (-not $item.PSIsContainer -and -not (Test-IsReparsePoint $item)) {
+        $token = ''
+        try { $token = [System.IO.File]::ReadAllText($item.FullName) -replace '\s', '' } catch { $token = '' }
+        if ($token -cmatch '\Ask-ant-oat[A-Za-z0-9_-]*\z') {
+            $Plan.Environment[$variable] = $token
+            return
+        }
+    }
+    [Console]::Error.WriteLine("warning: ignoring the invalid .oauth-token of '$($Adapter.id)/$(Split-Path $ProfileDir -Leaf)'; using its stored login.")
+}
+
 # accountOverlay strategy: the schema-v2 runtime builds the launch plan (env,
 # overlay, injected secret); the launcher only starts it.
 function Invoke-LaunchAccountOverlay {
@@ -1368,6 +1411,7 @@ function Invoke-LaunchAccountOverlay {
     }
     Import-RuntimeModule
     $plan = Get-AccountOverlayLaunchPlan -Adapter $Adapter -ProfileDir $ProfileDir -Binary $Binary -BinaryArgs $BinaryArgs
+    Set-ClaudeOAuthToken -Adapter $Adapter -ProfileDir $ProfileDir -BinaryArgs $BinaryArgs -Plan $plan
     $exitCode = Start-LaunchPlan -Plan $plan -ReturnExitCode
     if ($Adapter.account.mechanism -eq 'fileOverlay' -and $plan.Mode -ne 'detached') {
         Complete-RuntimeProfileCredentialUpdates -Adapter $Adapter -ProfileDir $ProfileDir -Phase post -ChildExitCode $exitCode
@@ -1442,6 +1486,17 @@ function Invoke-LaunchIsolated {
         $environment['TMP']          = $tempDir
     }
 
+    $prependArgs = @()
+    foreach ($argument in @($Adapter.isolation.prependArgs)) {
+        if ($null -eq $argument -or $argument -eq '') { continue }
+        $prependArgs += ([string]$argument).
+            Replace('{profileDir}', $ProfileDir).
+            Replace('{profileId}', $profileId).
+            Replace('{authDir}', (Join-Path $ProfileDir 'auth')).
+            Replace('{runtimeRoot}', $ProfileDir).
+            Replace('{sharedStateRoot}', $ProfileDir).
+            Replace('{realHome}', $env:USERPROFILE)
+    }
     $adapterArgs = @()
     foreach ($argument in @($Adapter.isolation.args)) {
         if ($null -eq $argument -or $argument -eq '') { continue }
@@ -1453,7 +1508,7 @@ function Invoke-LaunchIsolated {
             Replace('{sharedStateRoot}', $ProfileDir).
             Replace('{realHome}', $env:USERPROFILE)
     }
-    $launchArgs = @()
+    $launchArgs = @($prependArgs)
     $adapterArgsInserted = $false
     foreach ($argument in @($BinaryArgs)) {
         if (-not $adapterArgsInserted -and $argument -eq '--') {
@@ -1464,7 +1519,7 @@ function Invoke-LaunchIsolated {
     }
     if (-not $adapterArgsInserted) { $launchArgs += @($adapterArgs) }
 
-    Start-LaunchPlan -Plan ([pscustomobject]@{
+    $plan = [pscustomobject]@{
         Binary = $Binary
         Arguments = @($launchArgs)
         Environment = $environment
@@ -1472,7 +1527,9 @@ function Invoke-LaunchIsolated {
         # must not inherit an unrelated id from the parent process.
         ClearEnvironment = @($Adapter.isolation.clearEnv) + @('MULTICLI_PROFILE_ID')
         Mode = $Adapter.isolation.mode
-    })
+    }
+    Set-ClaudeOAuthToken -Adapter $Adapter -ProfileDir $ProfileDir -BinaryArgs $BinaryArgs -Plan $plan
+    Start-LaunchPlan -Plan $plan
 }
 
 # userDataDir strategy: pass the adapter's --user-data-dir-style args and
@@ -1716,13 +1773,15 @@ function Get-ProfileJsonData {
                     elseif (Test-Path -LiteralPath (Join-Path $profile.FullName '.isolated') -PathType Leaf) { 'isolated' }
                     else { 'full' }
                 $profileSchemaVersion = $(if (Test-Path -LiteralPath (Join-Path $profile.FullName '.profile.json') -PathType Leaf) { 2 } else { 1 })
+                $oauthToken = if ($toolDir.Name -eq 'claude-cli') { Get-Item -LiteralPath (Join-Path $profile.FullName '.oauth-token') -Force -ErrorAction SilentlyContinue }
+                $hasOAuthToken = $oauthToken -and -not $oauthToken.PSIsContainer -and -not (Test-IsReparsePoint $oauthToken) -and $oauthToken.Length -gt 0
                 $profiles += [ordered]@{
                     tool = $toolDir.Name
                     name = $profile.Name
                     type = $type
                     schemaVersion = $profileSchemaVersion
                     sizeBytes = [long](Get-FolderSizeBytes -Path $profile.FullName)
-                    hasAuthFile = [bool](Test-ProfileHasAuthFile -ProfileDir $profile.FullName -SchemaVersion $profileSchemaVersion -CredentialPaths $credentialPaths)
+                    hasAuthFile = [bool]($hasOAuthToken -or (Test-ProfileHasAuthFile -ProfileDir $profile.FullName -SchemaVersion $profileSchemaVersion -CredentialPaths $credentialPaths))
                 }
             }
         }
@@ -2517,7 +2576,7 @@ EXAMPLES
   nini-agents launch codex/acme -- exec --search "fix the build"
   nini-agents exec codex/acme -- app-server --stdio
   nini-agents continue codex rate-limited fresh-account   # resume a chat under another account
-  claude-cli-work          # via auto-generated alias on `$PATH
+  claude-work              # via auto-generated alias on `$PATH
 
 "@ | Write-Host
 }

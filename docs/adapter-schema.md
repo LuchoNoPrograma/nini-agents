@@ -15,6 +15,11 @@ Schema v2 separates account credentials from ordinary tool state. The machine-re
 - `concurrency.level`, `.singletonScope`
 - `support.windows`, `.macos`, `.linux`
 
+Binary candidates are tried in declaration order. POSIX candidates may use
+`$HOME` and `~`; they may also use `$NVM_BIN` to prefer a package installed by
+the active NVM-managed npm. When NVM is not active, an unresolved `$NVM_BIN`
+candidate is skipped and discovery continues with the remaining candidates.
+
 `normalState.filePaths` is optional. It marks entries already declared exactly in `sharedPaths` or `sessionPaths` that must be treated as files rather than directories; it cannot introduce another state path. `normalState.directPaths` is also optional and must be an exact subset of those same state lists. Direct paths remain under `normalState.root` and are not created or linked inside `.runtime`; the adapter must route the tool to that root explicitly. `normalState.runtimeSubdir` is optional and scopes the runtime view to a safe relative directory below the declared root.
 
 `normalState.migrationPreservePaths` is an optional migration-only
@@ -121,8 +126,11 @@ Credential and state entries are relative to their declared root. Absolute paths
 
 For a schema-v2 file/process account-overlay launch, adapter-declared
 `isolation.args` are expanded with the same placeholders and placed after user
-options, but before a literal `--` positional delimiter. This is appropriate
-for tool configuration that must enforce the account boundary.
+options, but before a literal `--` positional delimiter. Adapter-declared
+`isolation.prependArgs` are expanded with the same placeholders and placed
+before all user arguments and subcommands (for CLIs whose global flags must
+precede subcommands). Both are appropriate for tool configuration that must
+enforce the account boundary.
 `unsafePaths` are recognized declarations, but a legacy migration that finds
 one fails before writing; they are never silently treated as ordinary state.
 

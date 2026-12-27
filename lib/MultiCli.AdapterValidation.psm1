@@ -147,7 +147,7 @@ function Test-AdapterFields {
     if ($SchemaVersion -eq 2) { $allowedTopLevel += @('account', 'normalState', 'sharedCredentialState', 'concurrency', 'support') }
     Test-AdapterObjectFields -Errors $Errors -Object $Adapter -Allowed $allowedTopLevel -Label ''
     $isolation = Get-ObjectProperty -Object $Adapter -Name 'isolation'
-    Test-AdapterObjectFields -Errors $Errors -Object $isolation -Allowed @('strategy', 'mode', 'env', 'clearEnv', 'args', 'shareFromRealHome') -Label 'isolation'
+    Test-AdapterObjectFields -Errors $Errors -Object $isolation -Allowed @('strategy', 'mode', 'env', 'clearEnv', 'args', 'prependArgs', 'shareFromRealHome') -Label 'isolation'
     if ($SchemaVersion -eq 1) {
         Test-AdapterObjectFields -Errors $Errors -Object (Get-ObjectProperty -Object $Adapter -Name 'share') -Allowed @('systemHome', 'linkable', 'neverLink') -Label 'share'
         Test-AdapterObjectFields -Errors $Errors -Object (Get-ObjectProperty -Object $Adapter -Name 'session') -Allowed @('portable', 'paths', 'credentials', 'reason', 'resumeHint') -Label 'session'
